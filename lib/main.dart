@@ -67,6 +67,12 @@ class Store {
     if (!await f.exists()) return {'items': <Map<String, dynamic>>[], 'categorias': categories.map(defaultCategory).toList()};
     return decode(await f.readAsString());
   }
+  static Future<void> reset() async {
+    final f = await file;
+    final tmp = File('${f.path}.tmp');
+    if (await tmp.exists()) await tmp.delete();
+    if (await f.exists()) await f.delete();
+  }
   static Future<void> save(List<Map<String, dynamic>> items, List<Map<String, dynamic>> cats) async {
     final f = await file;
     final tmp = File('${f.path}.tmp');
@@ -111,6 +117,7 @@ class _HomeState extends State<Home> {
   List<Map<String, dynamic>> items = [];
   List<Map<String, dynamic>> categoryDefs = categories.map(defaultCategory).toList();
   bool loading = true;
+  bool saving = false;
   String search = '';
   String? selectedCategory;
   @override void initState() { super.initState(); _load(); }
@@ -120,8 +127,11 @@ class _HomeState extends State<Home> {
   }
   void _message(String text) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text))); }
   Future<void> _persist(List<Map<String, dynamic>> next, [List<Map<String, dynamic>>? nextCats]) async {
+    if (loading || saving) return;
+    setState(() => saving = true);
     try { await Store.save(next, nextCats ?? categoryDefs); if (mounted) setState(() { items = next; if (nextCats != null) categoryDefs = nextCats; }); }
     catch (e) { _message('Não foi possível salvar: $e'); }
+    finally { if (mounted) setState(() => saving = false); }
   }
   Future<void> _edit(String category, [Map<String, dynamic>? existing]) async {
     final updated = await Navigator.push<Map<String, dynamic>>(context, MaterialPageRoute(builder: (_) => Editor(category: category, existing: existing, definition: categoryDefs.firstWhere((e) => e['id'] == category))));
@@ -167,6 +177,42 @@ class _HomeState extends State<Home> {
       if (ok == true) {await _persist(imported, importedCats); setState(() {selectedCategory = null; search = '';}); _message('Coleção importada.');}
     } catch (e) { _message('Falha ao importar: $e'); }
   }
+  Future<void> _reset() async {
+    if (loading || saving) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Restaurar estado inicial?'),
+        content: const Text(
+          'Todos os registros, imagens, categorias e campos personalizados '
+          'serão apagados. As cinco categorias originais serão restauradas.\n\n'
+          'Esta ação não pode ser desfeita. Exporte um backup JSON antes de continuar.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Apagar tudo')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted || loading || saving) return;
+    setState(() => loading = true);
+    try {
+      await Store.reset();
+      if (!mounted) return;
+      setState(() {
+        items = [];
+        categoryDefs = categories.map(defaultCategory).toList();
+        selectedCategory = null;
+        search = '';
+      });
+      _message('Estado inicial restaurado.');
+    } catch (e) {
+      _message('Não foi possível restaurar: $e');
+    } finally {
+      if (mounted) setState(() => loading = false);
+    }
+  }
   Future<void> _openSite(String value) async {
     final raw = value.trim(); if (raw.isEmpty) return;
     final uri = Uri.tryParse(raw.contains('://') ? raw : 'https://$raw');
@@ -184,10 +230,17 @@ class _HomeState extends State<Home> {
     final visibleCategories = categoryDefs.where((c) => c['oculta'] != true && items.any((i) => i['categoria'] == c['id'])).map((e) => e['id'].toString()).toList();
     return Scaffold(appBar: AppBar(title: const Row(mainAxisSize: MainAxisSize.min, children: [Text('Ω', style: TextStyle(color: red, fontSize: 32, fontWeight: FontWeight.bold)), SizedBox(width: 10), Text('OmegaCollection')])),
       drawer: Drawer(child: SafeArea(child: ListView(children: [const ListTile(title: Text('OmegaCollection'), subtitle: Text('Sua coleção. Seu universo.')),
-        ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar JSON', style: TextStyle(color: red)), onTap: () {Navigator.pop(context); _export();}),
-        ListTile(leading: const Icon(Icons.file_download_outlined, color: red), title: const Text('Importar JSON', style: TextStyle(color: red)), onTap: () {Navigator.pop(context); _import();}),
+        ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _export();}),
+        ListTile(leading: const Icon(Icons.file_download_outlined, color: red), title: const Text('Importar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _import();}),
+        const Divider(),
+        ListTile(
+          enabled: !loading && !saving,
+          leading: const Icon(Icons.delete_forever_outlined, color: red),
+          title: const Text('Restaurar estado inicial', style: TextStyle(color: red)),
+          onTap: loading || saving ? null : () { Navigator.pop(context); _reset(); },
+        ),
         ]))),
-      floatingActionButton: Row(mainAxisSize: MainAxisSize.min, children: [
+      floatingActionButton: loading || saving ? null : Row(mainAxisSize: MainAxisSize.min, children: [
         FloatingActionButton.extended(
           heroTag: 'manage_categories',
           backgroundColor: const Color(0xFF25262B), foregroundColor: Colors.white,
