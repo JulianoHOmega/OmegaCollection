@@ -397,6 +397,7 @@ class _EditorState extends State<Editor> {
       if (mounted) setState(() => capaBase64 = base64Encode(bytes));
     } catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Não foi possível selecionar a capa: $e'))); }
   }
+  bool get isBuiltin => categories.contains(widget.category);
   final keys = ['nome', 'ano', 'autor', 'preco', 'site', 'descricao', 'colecao', 'observacoes'];
   @override void initState() {
     super.initState(); final old = widget.existing ?? {};
@@ -450,7 +451,7 @@ class _EditorState extends State<Editor> {
     ));
   }
   void save() {
-    final values = {for (final e in fields.entries) e.key: e.value.text.trim()};
+    final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.value.text.trim()};
     final personalized = <String, String>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
     final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v.isNotEmpty);
     if (!hasText && formato.isEmpty && avaliacao.isEmpty && situacao.isEmpty && seasons.isEmpty && capaBase64.isEmpty) {
@@ -458,17 +459,17 @@ class _EditorState extends State<Editor> {
     }
     final record = <String, dynamic>{'id': widget.existing?['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(), 'categoria': widget.category, ...values, 'personalizados': personalized,
       if (capaBase64.isNotEmpty) 'capaBase64': capaBase64,
-      if (widget.category != 'Sites') 'formato': formato,
+      if ((isBuiltin && widget.category != 'Sites') || (!isBuiltin && formato.isNotEmpty)) 'formato': formato,
       if (widget.category == 'Jogos') ...{'avaliacao': avaliacao, 'situacao': situacao},
       if (widget.category == 'Séries') 'temporadas': seasons};
     Navigator.pop(context, record);
   }
-  @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.category}' : 'Editar: ${widget.category}')),
+  @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.definition['nome']}' : 'Editar: ${widget.definition['nome']}')),
     body: ListView(padding: const EdgeInsets.all(16), children: [
       if (widget.category != 'Sites') input('nome', 'Nome'),
       if (widget.category == 'Filmes' || widget.category == 'Livros') input('ano', 'Ano', keyboard: TextInputType.number),
       if (widget.category == 'Livros') input('autor', 'Autor'),
-      if (widget.category != 'Sites') dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v),
+      if (isBuiltin && widget.category != 'Sites') dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v),
       if (widget.category == 'Jogos') ...[input('preco', 'Preço pago (R\$)', keyboard: const TextInputType.numberWithOptions(decimal: true)),
         dropdown('Avaliação', avaliacao, ['Bom', 'Ruim'], (v) => avaliacao = v),
         dropdown('Situação', situacao, ['Baixar', 'Não baixar', 'Terminei', 'Abandonei'], (v) => situacao = v)],
@@ -481,7 +482,7 @@ class _EditorState extends State<Editor> {
         OutlinedButton.icon(onPressed: () => addSeason(), icon: const Icon(Icons.add), label: const Text('Adicionar temporada')),
         const SizedBox(height: 12)
       ],
-      if (widget.category != 'Sites') ...[
+      if (isBuiltin && widget.category != 'Sites') ...[
         const SizedBox(height: 12),
         Row(children: [CoverImage(base64Value: capaBase64, size: 88), const SizedBox(width: 16),
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -492,7 +493,7 @@ class _EditorState extends State<Editor> {
       ],
       if (customFields.isNotEmpty) ...[const SizedBox(height: 12), const Text('Campos personalizados', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)), const SizedBox(height: 12)],
       for (final field in customFields) customInput(field),
-      input('colecao', 'Coleção (opcional)'), input('observacoes', 'Observações'),
+      if (isBuiltin) ...[input('colecao', 'Coleção (opcional)'), input('observacoes', 'Observações')],
       const SizedBox(height: 12), FilledButton.icon(onPressed: save, icon: const Icon(Icons.save_outlined), label: const Text('Salvar registro')),
       const SizedBox(height: 20), const Text('Todos os campos são opcionais, mas pelo menos um precisa ter dados.', textAlign: TextAlign.center, style: TextStyle(color: silver))
     ]));
