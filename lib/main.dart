@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
@@ -396,6 +397,21 @@ class _HomeState extends State<Home> {
   }
 }
 
+class CollectionDateFormatter extends TextInputFormatter {
+  @override
+  TextEditingValue formatEditUpdate(TextEditingValue oldValue, TextEditingValue newValue) {
+    var digits = newValue.text.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.length > 8) { digits = digits.substring(0, 8); }
+    final buffer = StringBuffer();
+    for (var i = 0; i < digits.length; i++) {
+      if (i == 2 || i == 4) { buffer.write('/'); }
+      buffer.write(digits[i]);
+    }
+    final text = buffer.toString();
+    return TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+  }
+}
+
 class Editor extends StatefulWidget {
   final String category; final Map<String, dynamic>? existing; final Map<String, dynamic> definition;
   const Editor({super.key, required this.category, required this.definition, this.existing});
@@ -408,6 +424,52 @@ class _EditorState extends State<Editor> {
   String capaBase64 = '';
   final Map<String, TextEditingController> customControllers = {};
   final Map<String, String> customSelections = {};
+  final Map<String, String> currencies = {};
+  static const currencyOptions = ['R\$', 'US\$', '€', '£', '¥', 'CHF', 'ARS'];
+  void loadMoney(String id, TextEditingController controller) {
+    currencies[id] = currencyOptions.first;
+    for (final currency in currencyOptions) {
+      if (controller.text.startsWith('$currency ')) {
+        currencies[id] = currency;
+        controller.text = controller.text.substring(currency.length + 1);
+        break;
+      }
+    }
+  }
+  String moneyValue(String id, TextEditingController controller) {
+    final value = controller.text.trim();
+    return value.isEmpty ? '' : '${currencies[id] ?? currencyOptions.first} $value';
+  }
+  Widget moneyInput(String id, String label, TextEditingController controller) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: Row(children: [
+      SizedBox(width: 105, child: DropdownButtonFormField<String>(
+        initialValue: currencies[id] ?? currencyOptions.first,
+        decoration: const InputDecoration(labelText: 'Moeda'),
+        items: currencyOptions.map((c) => DropdownMenuItem(value: c, child: Text(c))).toList(),
+        onChanged: (v) => setState(() => currencies[id] = v ?? currencyOptions.first),
+      )),
+      const SizedBox(width: 12),
+      Expanded(child: TextField(controller: controller,
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        inputFormatters: [TextInputFormatter.withFunction((oldValue, newValue) => RegExp(r'^\d*(?:[,.]\d{0,2})?$').hasMatch(newValue.text) ? newValue : oldValue)],
+        decoration: InputDecoration(labelText: label))),
+    ]));
+  String get recordTitle {
+    final old = widget.existing ?? {};
+    for (final key in ['nome', 'site', 'descricao', 'colecao', 'observacoes']) {
+      final value = '${old[key] ?? ''}'.trim();
+      if (value.isNotEmpty) { return value; }
+    }
+    final values = old['personalizados'];
+    if (values is Map) {
+      for (final field in customFields.where((f) => f['tipo'] != 'Imagem')) {
+        final value = '${values[field['id']] ?? ''}'.trim();
+        if (value.isNotEmpty) { return value; }
+      }
+    }
+    return 'Registro sem título';
+  }
   List<Map<String, dynamic>> get customFields => (widget.definition['campos'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
   Future<void> pickCover([String? customId]) async {
     try {
@@ -431,6 +493,7 @@ class _EditorState extends State<Editor> {
   @override void initState() {
     super.initState(); final old = widget.existing ?? {};
     fields = {for (final k in keys) k: TextEditingController(text: '${old[k] ?? ''}')};
+    loadMoney('preco', fields['preco']!);
     capaBase64 = '${old['capaBase64'] ?? ''}';
     formato = '${old['formato'] ?? ''}'; avaliacao = '${old['avaliacao'] ?? ''}'; situacao = '${old['situacao'] ?? ''}';
     final oldCustom = old['personalizados'] is Map ? old['personalizados'] as Map : <String, dynamic>{};
@@ -438,11 +501,12 @@ class _EditorState extends State<Editor> {
       final id = f['id'].toString();
       customControllers[id] = TextEditingController(text: '${oldCustom[id] ?? ''}');
       customSelections[id] = '${oldCustom[id] ?? ''}';
+      if (f['tipo'] == 'Dinheiro') { loadMoney(id, customControllers[id]!); }
     }
     seasons = (old['temporadas'] as List? ?? []).map((e) => Map<String, String>.from((e as Map).map((k, v) => MapEntry('$k', '$v')))).toList();
   }
   @override void dispose() {for (final c in fields.values) {c.dispose();} for (final c in customControllers.values) {c.dispose();} super.dispose();}
-  Widget input(String key, String label, {TextInputType? keyboard}) => Padding(padding: const EdgeInsets.only(bottom: 12), child: TextField(controller: fields[key], keyboardType: keyboard, maxLines: key == 'observacoes' || key == 'descricao' ? 3 : 1, decoration: InputDecoration(labelText: label)));
+  Widget input(String key, String label, {TextInputType? keyboard}) => Padding(padding: const EdgeInsets.only(bottom: 12), child: TextField(controller: fields[key], keyboardType: keyboard, inputFormatters: key == 'ano' ? [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(4)] : null, maxLines: key == 'observacoes' || key == 'descricao' ? 3 : 1, decoration: InputDecoration(labelText: label)));
   Widget dropdown(String label, String value, List<String> choices, ValueChanged<String> update) => Padding(padding: const EdgeInsets.only(bottom: 12), child: DropdownButtonFormField<String>(initialValue: value, decoration: InputDecoration(labelText: label), items: ['', ...choices].map((v) => DropdownMenuItem(value: v, child: Text(v.isEmpty ? 'Não informado' : v))).toList(), onChanged: (v) => setState(() => update(v ?? ''))));
   Future<void> addSeason([int? index]) async {
     final previous = index == null ? <String, String>{} : seasons[index];
@@ -450,9 +514,9 @@ class _EditorState extends State<Editor> {
     final name = TextEditingController(text: previous['nome'] ?? '');
     final year = TextEditingController(text: previous['ano'] ?? '');
     final result = await showDialog<Map<String, String>>(context: context, builder: (ctx) => AlertDialog(title: Text(index == null ? 'Adicionar temporada' : 'Editar temporada'), content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-      TextField(controller: number, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Número')),
+      TextField(controller: number, keyboardType: TextInputType.number, inputFormatters: [FilteringTextInputFormatter.digitsOnly], decoration: const InputDecoration(labelText: 'Número')),
       TextField(controller: name, decoration: const InputDecoration(labelText: 'Nome (opcional)')),
-      TextField(controller: year, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Ano'))])),
+      TextField(controller: year, keyboardType: TextInputType.number, inputFormatters: [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(4)], decoration: const InputDecoration(labelText: 'Ano'))])),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
         FilledButton(onPressed: () {if ([number.text, name.text, year.text].every((e) => e.trim().isEmpty)) return;
           Navigator.pop(ctx, {'numero': number.text.trim(), 'nome': name.text.trim(), 'ano': year.text.trim()});}, child: const Text('Salvar'))]));
@@ -463,6 +527,7 @@ class _EditorState extends State<Editor> {
     final id = field['id'].toString();
     final type = field['tipo'].toString();
     final label = field['nome'].toString();
+    if (type == 'Dinheiro') { return moneyInput(id, label, customControllers[id]!); }
     if (type == 'Imagem') {
       final value = customSelections[id] ?? '';
       return Padding(padding: const EdgeInsets.only(bottom: 12), child: Row(children: [
@@ -486,13 +551,14 @@ class _EditorState extends State<Editor> {
     }
     return Padding(padding: const EdgeInsets.only(bottom: 12), child: TextField(
       controller: customControllers[id],
-      keyboardType: type == 'Número' ? TextInputType.number : type == 'Data' ? TextInputType.datetime : TextInputType.text,
+      keyboardType: type == 'Número' || type == 'Data' ? TextInputType.number : TextInputType.text,
+      inputFormatters: type == 'Número' ? [FilteringTextInputFormatter.digitsOnly] : type == 'Data' ? [CollectionDateFormatter()] : null,
       decoration: InputDecoration(labelText: '$label${type == 'Data' ? ' (DD/MM/AAAA)' : ''}'),
     ));
   }
   void save() {
-    final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.value.text.trim()};
-    final personalized = <String, String>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
+    final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.key == 'preco' && widget.category == 'Jogos' ? moneyValue('preco', e.value) : e.value.text.trim()};
+    final personalized = <String, String>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Dinheiro' ? moneyValue(f['id'].toString(), customControllers[f['id'].toString()]!) : f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
     final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v.isNotEmpty);
     if (!hasText && formato.isEmpty && avaliacao.isEmpty && situacao.isEmpty && seasons.isEmpty && capaBase64.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Preencha ao menos um campo.'))); return;
@@ -504,13 +570,13 @@ class _EditorState extends State<Editor> {
       if (widget.category == 'Séries') 'temporadas': seasons};
     Navigator.pop(context, record);
   }
-  @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.definition['nome']}' : 'Editar: ${widget.definition['nome']}')),
+  @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.definition['nome']}' : 'Editar: $recordTitle')),
     body: ListView(padding: const EdgeInsets.all(16), children: [
       if (widget.category != 'Sites') input('nome', 'Nome'),
       if ((widget.category == 'Filmes' || widget.category == 'Livros') && showField('ano')) input('ano', 'Ano', keyboard: TextInputType.number),
       if (widget.category == 'Livros' && showField('autor')) input('autor', 'Autor'),
       if (isBuiltin && widget.category != 'Sites' && showField('formato')) dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v),
-      if (widget.category == 'Jogos') ...[if (showField('preco')) input('preco', 'Preço pago (R\$)', keyboard: const TextInputType.numberWithOptions(decimal: true)),
+      if (widget.category == 'Jogos') ...[if (showField('preco')) moneyInput('preco', 'Preço pago', fields['preco']!),
         if (showField('avaliacao')) dropdown('Avaliação', avaliacao, ['Bom', 'Ruim'], (v) => avaliacao = v),
         if (showField('situacao')) dropdown('Situação', situacao, ['Baixar', 'Não baixar', 'Terminei', 'Abandonei'], (v) => situacao = v)],
       if (widget.category == 'Sites') ...[input('site', 'Endereço do site'), if (showField('descricao')) input('descricao', 'Sobre o que é o site')],
@@ -625,7 +691,7 @@ class _CategoryManagerState extends State<CategoryManager> {
         TextField(controller: name, decoration: const InputDecoration(labelText: 'Nome do campo (ex.: Local)')),
         const SizedBox(height: 12),
         DropdownButtonFormField<String>(initialValue: type, decoration: const InputDecoration(labelText: 'Tipo'),
-          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
           onChanged: (v) => update(() => type = v ?? 'Texto')),
         if (type == 'Seleção') ...[const SizedBox(height: 12), TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)'))],
       ])),
