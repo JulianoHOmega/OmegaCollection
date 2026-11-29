@@ -36,6 +36,19 @@ IconData categoryIcon(String category) => categories.contains(category) ? builti
 String newId() => DateTime.now().microsecondsSinceEpoch.toString();
 Map<String, dynamic> defaultCategory(String name) => {'id': name, 'nome': name, 'padrao': true, 'oculta': false, 'campos': <dynamic>[]};
 
+Map<String, String> standardFields(String category) => {
+  if (category == 'Filmes' || category == 'Livros') 'ano': 'Ano',
+  if (category == 'Livros') 'autor': 'Autor',
+  if (categories.contains(category) && category != 'Sites') 'formato': 'Formato',
+  if (category == 'Jogos') ...{'preco': 'Preço pago', 'avaliacao': 'Avaliação', 'situacao': 'Situação'},
+  if (category == 'Sites') 'descricao': 'Sobre o que é o site',
+  if (category == 'Séries') 'temporadas': 'Temporadas',
+  if (categories.contains(category) && category != 'Sites') ...{'capaBase64': 'Capa', 'colecao': 'Coleção'},
+  if (categories.contains(category)) 'observacoes': 'Observações',
+};
+bool fieldVisible(Map<String, dynamic> category, String key) =>
+    !(category['camposOcultos'] is List && (category['camposOcultos'] as List).contains(key));
+
 class Store {
   static Future<File> get file async {
     final dir = await getApplicationSupportDirectory();
@@ -310,7 +323,7 @@ class _HomeState extends State<Home> {
               entry.key != 'capaBase64' &&
               entry.value.toString().toLowerCase().contains(search.trim()))))
             Card(child: ListTile(
-              leading: CoverImage(base64Value: '${item['capaBase64'] ?? ''}', size: 54),
+              leading: CoverImage(base64Value: fieldVisible(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
               title: Text(_title(item)),
               subtitle: Text('${categoryDefs.firstWhere((c) => c['id'] == item['categoria'])['nome']} · ${_subtitle(item)}', maxLines: 2, overflow: TextOverflow.ellipsis),
               onTap: () {
@@ -345,7 +358,7 @@ class _HomeState extends State<Home> {
         ] else ...[
           for (final item in items.where((e) => e['categoria'] == selectedCategory && e.values.toString().toLowerCase().contains(search)))
             Card(child: ListTile(
-              leading: CoverImage(base64Value: '${item['capaBase64'] ?? ''}', size: 54),
+              leading: CoverImage(base64Value: fieldVisible(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
               title: Text(_title(item)), subtitle: Text(_subtitle(item), maxLines: 2, overflow: TextOverflow.ellipsis),
               onTap: () => selectedCategory == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty ? _openSite('${item['site']}') : _edit(selectedCategory!, item),
               trailing: PopupMenuButton<String>(onSelected: (choice) {if (choice == 'edit') _edit(selectedCategory!, item); if (choice == 'delete') _delete(item); if (choice == 'open') _openSite('${item['site'] ?? ''}');},
@@ -356,19 +369,29 @@ class _HomeState extends State<Home> {
       ]));
   }
 
+  Iterable<String> textualCustomValues(Map<String, dynamic> item) sync* {
+    final values = item['personalizados'];
+    if (values is! Map) return;
+    final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria'], orElse: () => <String, dynamic>{});
+    final imageIds = (def['campos'] as List? ?? []).where((f) => f is Map && f['tipo'] == 'Imagem').map((f) => f['id']).toSet();
+    for (final entry in values.entries) {
+      if (!imageIds.contains(entry.key)) yield entry.value.toString();
+    }
+  }
   String _title(Map<String, dynamic> item) {
     for (final key in ['nome', 'site', 'descricao', 'colecao', 'observacoes']) {
       final value = '${item[key] ?? ''}'.trim(); if (value.isNotEmpty) return value;
     }
     final values = item['personalizados'];
-    if (values is Map) { for (final v in values.values) { if ('$v'.trim().isNotEmpty) return '$v'; } }
+    if (values is Map) { for (final v in textualCustomValues(item)) { if (v.trim().isNotEmpty) return v; } }
     return 'Registro sem título';
   }
   String _subtitle(Map<String, dynamic> item) {
-    if (item['categoria'] == 'Séries') return '${(item['temporadas'] as List? ?? []).length} temporada(s) · ${item['colecao'] ?? ''}';
-    if (item['categoria'] == 'Sites') return '${item['descricao'] ?? ''}';
-    final parts = ['autor', 'ano', 'formato', 'preco', 'avaliacao', 'situacao', 'colecao'].map((k) => '${item[k] ?? ''}').where((v) => v.isNotEmpty).toList();
-    if (item['personalizados'] is Map) parts.addAll((item['personalizados'] as Map).values.map((v) => '$v').where((v) => v.isNotEmpty));
+    final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria'], orElse: () => <String, dynamic>{});
+    if (item['categoria'] == 'Sites') return [if (fieldVisible(def, 'descricao')) '${item['descricao'] ?? ''}', ...textualCustomValues(item)].where((v) => v.isNotEmpty).join(' · ');
+    final parts = ['autor', 'ano', 'formato', 'preco', 'avaliacao', 'situacao', 'colecao'].where((k) => fieldVisible(def, k)).map((k) => '${item[k] ?? ''}').where((v) => v.isNotEmpty).toList();
+    if (item['categoria'] == 'Séries' && fieldVisible(def, 'temporadas')) parts.insert(0, '${(item['temporadas'] as List? ?? []).length} temporada(s)');
+    parts.addAll(textualCustomValues(item).where((v) => v.isNotEmpty));
     return parts.join(' · ');
   }
 }
@@ -386,7 +409,7 @@ class _EditorState extends State<Editor> {
   final Map<String, TextEditingController> customControllers = {};
   final Map<String, String> customSelections = {};
   List<Map<String, dynamic>> get customFields => (widget.definition['campos'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
-  Future<void> pickCover() async {
+  Future<void> pickCover([String? customId]) async {
     try {
       final result = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['png', 'jpg', 'jpeg', 'webp'], withData: true);
       if (result == null) return;
@@ -394,9 +417,13 @@ class _EditorState extends State<Editor> {
       final bytes = selected.bytes ?? (selected.path == null ? null : await File(selected.path!).readAsBytes());
       if (bytes == null) throw const FormatException('Imagem indisponível.');
       if (bytes.length > 3 * 1024 * 1024) throw const FormatException('Escolha uma imagem de até 3 MB.');
-      if (mounted) setState(() => capaBase64 = base64Encode(bytes));
+      if (mounted) setState(() {
+        if (customId == null) { capaBase64 = base64Encode(bytes); }
+        else { customSelections[customId] = base64Encode(bytes); }
+      });
     } catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Não foi possível selecionar a capa: $e'))); }
   }
+  bool showField(String key) => fieldVisible(widget.definition, key);
   bool get isBuiltin => categories.contains(widget.category);
   final keys = ['nome', 'ano', 'autor', 'preco', 'site', 'descricao', 'colecao', 'observacoes'];
   @override void initState() {
@@ -434,6 +461,17 @@ class _EditorState extends State<Editor> {
     final id = field['id'].toString();
     final type = field['tipo'].toString();
     final label = field['nome'].toString();
+    if (type == 'Imagem') {
+      final value = customSelections[id] ?? '';
+      return Padding(padding: const EdgeInsets.only(bottom: 12), child: Row(children: [
+        CoverImage(base64Value: value, size: 88), const SizedBox(width: 16),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label), OutlinedButton.icon(onPressed: () => pickCover(id), icon: const Icon(Icons.image_outlined), label: const Text('Escolher imagem')),
+          if (value.isNotEmpty) TextButton(onPressed: () => setState(() => customSelections[id] = ''), child: const Text('Remover imagem')),
+          const Text('PNG, JPG, JPEG ou WebP (até 3 MB).'),
+        ])),
+      ]));
+    }
     if (type == 'Seleção' || type == 'Sim/Não') {
       final opts = type == 'Sim/Não' ? ['Sim', 'Não'] : (field['opcoes'] as List? ?? []).map((e) => e.toString()).toList();
       final value = customSelections[id] ?? '';
@@ -452,7 +490,7 @@ class _EditorState extends State<Editor> {
   }
   void save() {
     final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.value.text.trim()};
-    final personalized = <String, String>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
+    final personalized = <String, String>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
     final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v.isNotEmpty);
     if (!hasText && formato.isEmpty && avaliacao.isEmpty && situacao.isEmpty && seasons.isEmpty && capaBase64.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Preencha ao menos um campo.'))); return;
@@ -467,14 +505,14 @@ class _EditorState extends State<Editor> {
   @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.definition['nome']}' : 'Editar: ${widget.definition['nome']}')),
     body: ListView(padding: const EdgeInsets.all(16), children: [
       if (widget.category != 'Sites') input('nome', 'Nome'),
-      if (widget.category == 'Filmes' || widget.category == 'Livros') input('ano', 'Ano', keyboard: TextInputType.number),
-      if (widget.category == 'Livros') input('autor', 'Autor'),
-      if (isBuiltin && widget.category != 'Sites') dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v),
-      if (widget.category == 'Jogos') ...[input('preco', 'Preço pago (R\$)', keyboard: const TextInputType.numberWithOptions(decimal: true)),
-        dropdown('Avaliação', avaliacao, ['Bom', 'Ruim'], (v) => avaliacao = v),
-        dropdown('Situação', situacao, ['Baixar', 'Não baixar', 'Terminei', 'Abandonei'], (v) => situacao = v)],
-      if (widget.category == 'Sites') ...[input('site', 'Endereço do site'), input('descricao', 'Sobre o que é o site')],
-      if (widget.category == 'Séries') ...[
+      if ((widget.category == 'Filmes' || widget.category == 'Livros') && showField('ano')) input('ano', 'Ano', keyboard: TextInputType.number),
+      if (widget.category == 'Livros' && showField('autor')) input('autor', 'Autor'),
+      if (isBuiltin && widget.category != 'Sites' && showField('formato')) dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v),
+      if (widget.category == 'Jogos') ...[if (showField('preco')) input('preco', 'Preço pago (R\$)', keyboard: const TextInputType.numberWithOptions(decimal: true)),
+        if (showField('avaliacao')) dropdown('Avaliação', avaliacao, ['Bom', 'Ruim'], (v) => avaliacao = v),
+        if (showField('situacao')) dropdown('Situação', situacao, ['Baixar', 'Não baixar', 'Terminei', 'Abandonei'], (v) => situacao = v)],
+      if (widget.category == 'Sites') ...[input('site', 'Endereço do site'), if (showField('descricao')) input('descricao', 'Sobre o que é o site')],
+      if (widget.category == 'Séries' && showField('temporadas')) ...[
         const Text('Temporadas', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         for (var i = 0; i < seasons.length; i++) ListTile(title: Text('Temporada ${seasons[i]['numero']?.isEmpty == true ? '?' : seasons[i]['numero']} ${seasons[i]['nome'] ?? ''}'),
           subtitle: Text('Ano: ${seasons[i]['ano']?.isEmpty == true ? 'não informado' : seasons[i]['ano']}'),
@@ -482,7 +520,7 @@ class _EditorState extends State<Editor> {
         OutlinedButton.icon(onPressed: () => addSeason(), icon: const Icon(Icons.add), label: const Text('Adicionar temporada')),
         const SizedBox(height: 12)
       ],
-      if (isBuiltin && widget.category != 'Sites') ...[
+      if (isBuiltin && widget.category != 'Sites' && showField('capaBase64')) ...[
         const SizedBox(height: 12),
         Row(children: [CoverImage(base64Value: capaBase64, size: 88), const SizedBox(width: 16),
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -493,7 +531,8 @@ class _EditorState extends State<Editor> {
       ],
       if (customFields.isNotEmpty) ...[const SizedBox(height: 12), const Text('Campos personalizados', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)), const SizedBox(height: 12)],
       for (final field in customFields) customInput(field),
-      if (isBuiltin) ...[input('colecao', 'Coleção (opcional)'), input('observacoes', 'Observações')],
+      if (isBuiltin && widget.category != 'Sites' && showField('colecao')) input('colecao', 'Coleção'),
+      if (isBuiltin && showField('observacoes')) input('observacoes', 'Observações'),
       const SizedBox(height: 12), FilledButton.icon(onPressed: save, icon: const Icon(Icons.save_outlined), label: const Text('Salvar registro')),
       const SizedBox(height: 20), const Text('Todos os campos são opcionais, mas pelo menos um precisa ter dados.', textAlign: TextAlign.center, style: TextStyle(color: silver))
     ]));
@@ -584,7 +623,7 @@ class _CategoryManagerState extends State<CategoryManager> {
         TextField(controller: name, decoration: const InputDecoration(labelText: 'Nome do campo (ex.: Local)')),
         const SizedBox(height: 12),
         DropdownButtonFormField<String>(initialValue: type, decoration: const InputDecoration(labelText: 'Tipo'),
-          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
           onChanged: (v) => update(() => type = v ?? 'Texto')),
         if (type == 'Seleção') ...[const SizedBox(height: 12), TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)'))],
       ])),
@@ -621,6 +660,13 @@ class _CategoryManagerState extends State<CategoryManager> {
     if (field['tipo'] == 'Seleção') field['opcoes'] = result['opcoes'];
     await commit();
   }
+  Future<void> toggleStandardField(Map<String, dynamic> category, String key) async {
+    final hidden = List<String>.from(category['camposOcultos'] as List? ?? []);
+    if (hidden.contains(key)) { hidden.remove(key); }
+    else { hidden.add(key); }
+    category['camposOcultos'] = hidden;
+    await commit();
+  }
   Future<void> deleteField(Map<String, dynamic> category, Map<String, dynamic> field) async {
     final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
       title: Text('Excluir campo ${field['nome']}?'),
@@ -639,7 +685,7 @@ class _CategoryManagerState extends State<CategoryManager> {
     floatingActionButton: FloatingActionButton.extended(backgroundColor: red, foregroundColor: Colors.white,
       onPressed: addCategory, icon: const Icon(Icons.add), label: const Text('Nova categoria')),
     body: ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 110), children: [
-      const Text('Personalize as categorias e os campos. Os campos originais das categorias padrão são preservados.', style: TextStyle(color: silver)),
+      const Text('Personalize as categorias e os campos. Os campos padrão podem ser removidos do formulário e restaurados sem perder os dados.', style: TextStyle(color: silver)),
       const SizedBox(height: 14),
       for (final category in defs) Card(child: ExpansionTile(
         leading: Icon(categoryIcon(category['id'].toString()), color: red),
@@ -653,6 +699,14 @@ class _CategoryManagerState extends State<CategoryManager> {
               label: Text(category['oculta'] == true ? 'Mostrar' : 'Ocultar')),
             TextButton.icon(onPressed: () => removeCategory(category), icon: const Icon(Icons.delete_outline, color: red), label: const Text('Excluir', style: TextStyle(color: red))),
           ]),
+          for (final entry in standardFields(category['id'].toString()).entries) ListTile(
+            title: Text(entry.value),
+            subtitle: Text(fieldVisible(category, entry.key) ? 'Campo padrão' : 'Campo padrão · Removido do formulário'),
+            trailing: IconButton(
+              tooltip: fieldVisible(category, entry.key) ? 'Remover campo do formulário' : 'Restaurar campo',
+              icon: Icon(fieldVisible(category, entry.key) ? Icons.delete_outline : Icons.restore),
+              onPressed: () => toggleStandardField(category, entry.key)),
+          ),
           for (final f in (category['campos'] as List)) ListTile(
             title: Text((f as Map)['nome'].toString()), subtitle: Text(f['tipo'].toString()),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
