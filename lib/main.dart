@@ -40,7 +40,8 @@ Map<String, String> standardFields(String category) => {
   if (category == 'Filmes' || category == 'Livros') 'ano': 'Ano',
   if (category == 'Livros') 'autor': 'Autor',
   if (categories.contains(category) && category != 'Sites') 'formato': 'Formato',
-  if (category == 'Jogos') ...{'preco': 'Preço pago', 'avaliacao': 'Avaliação', 'situacao': 'Situação'},
+  if (category == 'Jogos') ...{'preco': 'Preço pago', 'situacao': 'Situação'},
+  if (categories.contains(category) && category != 'Sites') 'avaliacao': 'Avaliação',
   if (category == 'Sites') 'descricao': 'Sobre o que é o site',
   if (category == 'Séries') 'temporadas': 'Temporadas',
   if (categories.contains(category) && category != 'Sites') ...{'capaBase64': 'Capa', 'colecao': 'Coleção'},
@@ -48,6 +49,26 @@ Map<String, String> standardFields(String category) => {
 };
 bool fieldVisible(Map<String, dynamic> category, String key) =>
     !(category['camposOcultos'] is List && (category['camposOcultos'] as List).contains(key));
+
+int ratingValue(dynamic value) {
+  final n = int.tryParse('$value') ?? 0;
+  return n >= 1 && n <= 5 ? n : 0;
+}
+
+class RatingStars extends StatelessWidget {
+  final int value;
+  final ValueChanged<int>? onChanged;
+  const RatingStars({super.key, required this.value, this.onChanged});
+  @override
+  Widget build(BuildContext context) => Wrap(children: [
+    for (var i = 1; i <= 5; i++)
+      if (onChanged == null)
+        Icon(Icons.star, size: 17, color: i <= value ? Colors.amber : Colors.grey.shade700)
+      else
+        IconButton(tooltip: '$i estrela(s)', onPressed: () => onChanged!(value == i ? 0 : i),
+          icon: Icon(Icons.star, size: 30, color: i <= value ? Colors.amber : Colors.grey.shade700)),
+  ]);
+}
 
 class Store {
   static Future<File> get file async {
@@ -168,7 +189,16 @@ class _HomeState extends State<Home> {
     try {
       final bytes = utf8.encode(Store.encode(items, categoryDefs));
       final result = await FilePicker.platform.saveFile(dialogTitle: 'Exportar coleção', fileName: 'omega_collection_backup.json', type: FileType.custom, allowedExtensions: ['json'], bytes: Uint8List.fromList(bytes));
-      if (result != null) _message('Backup exportado.');
+      if (result == null) return;
+      if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+        final path = result.toLowerCase().endsWith('.json') ? result : '$result.json';
+        final output = File(path);
+        await output.writeAsBytes(bytes, flush: true);
+        if (await output.length() != bytes.length) {
+          throw const FileSystemException('Backup incompleto.');
+        }
+      }
+      _message('Backup exportado.');
     } catch (e) { _message('Falha ao exportar: $e'); }
   }
   Future<void> _import() async {
@@ -325,7 +355,7 @@ class _HomeState extends State<Home> {
             Card(child: ListTile(
               leading: CoverImage(base64Value: fieldVisible(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
               title: Text(_title(item)),
-              subtitle: Text('${categoryDefs.firstWhere((c) => c['id'] == item['categoria'])['nome']} · ${_subtitle(item)}', maxLines: 2, overflow: TextOverflow.ellipsis),
+              subtitle: _recordSubtitle(item, global: true),
               onTap: () {
                 final category = '${item['categoria']}';
                 if (category == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty) {
@@ -359,7 +389,7 @@ class _HomeState extends State<Home> {
           for (final item in items.where((e) => e['categoria'] == selectedCategory && e.values.toString().toLowerCase().contains(search)))
             Card(child: ListTile(
               leading: CoverImage(base64Value: fieldVisible(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
-              title: Text(_title(item)), subtitle: Text(_subtitle(item), maxLines: 2, overflow: TextOverflow.ellipsis),
+              title: Text(_title(item)), subtitle: _recordSubtitle(item),
               onTap: () => selectedCategory == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty ? _openSite('${item['site']}') : _edit(selectedCategory!, item),
               trailing: PopupMenuButton<String>(onSelected: (choice) {if (choice == 'edit') _edit(selectedCategory!, item); if (choice == 'delete') _delete(item); if (choice == 'open') _openSite('${item['site'] ?? ''}');},
                 itemBuilder: (_) => [const PopupMenuItem(value: 'edit', child: Text('Editar')),
@@ -373,7 +403,7 @@ class _HomeState extends State<Home> {
     final values = item['personalizados'];
     if (values is! Map) return;
     final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria'], orElse: () => <String, dynamic>{});
-    final imageIds = (def['campos'] as List? ?? []).where((f) => f is Map && f['tipo'] == 'Imagem').map((f) => f['id']).toSet();
+    final imageIds = (def['campos'] as List? ?? []).where((f) => f is Map && (f['tipo'] == 'Imagem' || f['tipo'] == 'Avaliação')).map((f) => f['id']).toSet();
     for (final entry in values.entries) {
       if (!imageIds.contains(entry.key)) yield entry.value.toString();
     }
@@ -386,10 +416,24 @@ class _HomeState extends State<Home> {
     if (values is Map) { for (final v in textualCustomValues(item)) { if (v.trim().isNotEmpty) return v; } }
     return 'Registro sem título';
   }
+  Widget _recordSubtitle(Map<String, dynamic> item, {bool global = false}) {
+    final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria']);
+    final custom = item['personalizados'];
+    final rating = ratingValue(item['avaliacao']);
+    final description = _subtitle(item);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+      Text(global ? '${def['nome']} · $description' : description, maxLines: 2, overflow: TextOverflow.ellipsis),
+      if (standardFields('${item['categoria']}').containsKey('avaliacao') && fieldVisible(def, 'avaliacao') && rating > 0)
+        RatingStars(value: rating),
+      for (final f in (def['campos'] as List))
+        if (f['tipo'] == 'Avaliação' && custom is Map && ratingValue(custom[f['id']]) > 0)
+          Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [Text('${f['nome']}: '), RatingStars(value: ratingValue(custom[f['id']]))]),
+    ]);
+  }
   String _subtitle(Map<String, dynamic> item) {
     final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria'], orElse: () => <String, dynamic>{});
     if (item['categoria'] == 'Sites') return [if (fieldVisible(def, 'descricao')) '${item['descricao'] ?? ''}', ...textualCustomValues(item)].where((v) => v.isNotEmpty).join(' · ');
-    final parts = ['autor', 'ano', 'formato', 'preco', 'avaliacao', 'situacao', 'colecao'].where((k) => fieldVisible(def, k)).map((k) => '${item[k] ?? ''}').where((v) => v.isNotEmpty).toList();
+    final parts = ['autor', 'ano', 'formato', 'preco', 'situacao', 'colecao'].where((k) => fieldVisible(def, k)).map((k) => '${item[k] ?? ''}').where((v) => v.isNotEmpty).toList();
     if (item['categoria'] == 'Séries' && fieldVisible(def, 'temporadas')) parts.insert(0, '${(item['temporadas'] as List? ?? []).length} temporada(s)');
     parts.addAll(textualCustomValues(item).where((v) => v.isNotEmpty));
     return parts.join(' · ');
@@ -522,10 +566,17 @@ class _EditorState extends State<Editor> {
     number.dispose(); name.dispose(); year.dispose();
     if (result != null) setState(() {if (index == null) {seasons.add(result);} else {seasons[index] = result;}});
   }
+  Widget ratingInput(String label, int value, ValueChanged<int> update) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(label), RatingStars(value: value, onChanged: update),
+      Text(value == 0 ? 'Não avaliado' : '$value de 5 estrelas'),
+    ]));
   Widget customInput(Map<String, dynamic> field) {
     final id = field['id'].toString();
     final type = field['tipo'].toString();
     final label = field['nome'].toString();
+    if (type == 'Avaliação') { return ratingInput(label, ratingValue(customSelections[id]), (v) => setState(() => customSelections[id] = v == 0 ? '' : '$v')); }
     if (type == 'Dinheiro') { return moneyInput(id, label, customControllers[id]!); }
     if (type == 'Imagem') {
       final value = customSelections[id] ?? '';
@@ -557,15 +608,17 @@ class _EditorState extends State<Editor> {
   }
   void save() {
     final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.key == 'preco' && widget.category == 'Jogos' ? moneyValue('preco', e.value) : e.value.text.trim()};
-    final personalized = <String, String>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Dinheiro' ? moneyValue(f['id'].toString(), customControllers[f['id'].toString()]!) : f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
-    final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v.isNotEmpty);
-    if (!hasText && formato.isEmpty && avaliacao.isEmpty && situacao.isEmpty && seasons.isEmpty && capaBase64.isEmpty) {
+    final personalized = <String, dynamic>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Avaliação' ? ratingValue(customSelections[f['id'].toString()]) : f['tipo'] == 'Dinheiro' ? moneyValue(f['id'].toString(), customControllers[f['id'].toString()]!) : f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
+    final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v is int ? v > 0 : v.toString().isNotEmpty);
+    if (!hasText && formato.isEmpty && ratingValue(avaliacao) == 0 && situacao.isEmpty && seasons.isEmpty && capaBase64.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Preencha ao menos um campo.'))); return;
     }
     final record = <String, dynamic>{'id': widget.existing?['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(), 'categoria': widget.category, ...values, 'personalizados': personalized,
       if (capaBase64.isNotEmpty) 'capaBase64': capaBase64,
       if ((isBuiltin && widget.category != 'Sites') || (!isBuiltin && formato.isNotEmpty)) 'formato': formato,
-      if (widget.category == 'Jogos') ...{'avaliacao': avaliacao, 'situacao': situacao},
+      if (isBuiltin && widget.category != 'Sites') 'avaliacao': ratingValue(avaliacao),
+      if (widget.category == 'Jogos' && (widget.existing?['avaliacao'] == 'Bom' || widget.existing?['avaliacao'] == 'Ruim' || widget.existing?['avaliacaoAnterior'] != null)) 'avaliacaoAnterior': widget.existing?['avaliacaoAnterior'] ?? widget.existing?['avaliacao'] ?? avaliacao,
+      if (widget.category == 'Jogos') 'situacao': situacao,
       if (widget.category == 'Séries') 'temporadas': seasons};
     Navigator.pop(context, record);
   }
@@ -576,8 +629,8 @@ class _EditorState extends State<Editor> {
       if (widget.category == 'Livros' && showField('autor')) input('autor', 'Autor'),
       if (isBuiltin && widget.category != 'Sites' && showField('formato')) dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v),
       if (widget.category == 'Jogos') ...[if (showField('preco')) moneyInput('preco', 'Preço pago', fields['preco']!),
-        if (showField('avaliacao')) dropdown('Avaliação', avaliacao, ['Bom', 'Ruim'], (v) => avaliacao = v),
         if (showField('situacao')) dropdown('Situação', situacao, ['Baixar', 'Não baixar', 'Terminei', 'Abandonei'], (v) => situacao = v)],
+      if (isBuiltin && widget.category != 'Sites' && showField('avaliacao')) ratingInput('Avaliação', ratingValue(avaliacao), (v) => setState(() => avaliacao = v == 0 ? '' : '$v')),
       if (widget.category == 'Sites') ...[input('site', 'Endereço do site'), if (showField('descricao')) input('descricao', 'Sobre o que é o site')],
       if (widget.category == 'Séries' && showField('temporadas')) ...[
         const Text('Temporadas', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
@@ -690,7 +743,7 @@ class _CategoryManagerState extends State<CategoryManager> {
         TextField(controller: name, decoration: const InputDecoration(labelText: 'Nome do campo (ex.: Local)')),
         const SizedBox(height: 12),
         DropdownButtonFormField<String>(initialValue: type, decoration: const InputDecoration(labelText: 'Tipo'),
-          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro', 'Avaliação'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
           onChanged: (v) => update(() => type = v ?? 'Texto')),
         if (type == 'Seleção') ...[const SizedBox(height: 12), TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)'))],
       ])),
