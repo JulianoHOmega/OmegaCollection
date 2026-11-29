@@ -417,10 +417,12 @@ class _EditorState extends State<Editor> {
       final bytes = selected.bytes ?? (selected.path == null ? null : await File(selected.path!).readAsBytes());
       if (bytes == null) throw const FormatException('Imagem indisponível.');
       if (bytes.length > 3 * 1024 * 1024) throw const FormatException('Escolha uma imagem de até 3 MB.');
-      if (mounted) setState(() {
-        if (customId == null) { capaBase64 = base64Encode(bytes); }
-        else { customSelections[customId] = base64Encode(bytes); }
-      });
+      if (mounted) {
+        setState(() {
+          if (customId == null) { capaBase64 = base64Encode(bytes); }
+          else { customSelections[customId] = base64Encode(bytes); }
+        });
+      }
     } catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Não foi possível selecionar a capa: $e'))); }
   }
   bool showField(String key) => fieldVisible(widget.definition, key);
