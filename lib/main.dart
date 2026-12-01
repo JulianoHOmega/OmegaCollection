@@ -156,6 +156,26 @@ class Profiles {
   }
 }
 
+class ProfileAvatar extends StatelessWidget {
+  final String? photo;
+  final double size;
+  const ProfileAvatar({super.key, this.photo, this.size = 48});
+  @override
+  Widget build(BuildContext context) {
+    final fallback = Icon(Icons.person_outline, color: red, size: size * 0.6);
+    Widget child = fallback;
+    if (photo != null && photo!.isNotEmpty) {
+      try {
+        child = Image.memory(base64Decode(photo!), width: size, height: size,
+          fit: BoxFit.cover, errorBuilder: (_, error, stackTrace) => fallback);
+      } catch (_) { child = fallback; }
+    }
+    return SizedBox(width: size, height: size, child: ClipOval(
+      child: ColoredBox(color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        child: Center(child: child))));
+  }
+}
+
 class ProfileGate extends StatefulWidget {
   const ProfileGate({super.key});
   @override State<ProfileGate> createState() => _ProfileGateState();
@@ -199,12 +219,47 @@ class _ProfileGateState extends State<ProfileGate> {
       if (p != null && !await unlock(p)) return;
       if (!mounted) return;
       String name = p?['name'] as String? ?? '', password = '';
+      String? photo = p?['photoBase64'] as String?;
+      bool pickingPhoto = false;
       bool change = p == null, migrate = Profiles.entries.isEmpty;
-      final ok = await showDialog<bool>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(title: Text(p == null ? 'Criar perfil' : 'Editar perfil'), content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [TextFormField(initialValue: name, decoration: const InputDecoration(labelText: 'Nome'), onChanged: (v) => name = v), if (p != null) CheckboxListTile(value: change, title: const Text('Alterar ou remover senha'), onChanged: (v) => update(() => change = v ?? false)), if (change) TextField(obscureText: true, onChanged: (v) => password = v, decoration: const InputDecoration(labelText: 'Senha (opcional)')), if (p == null && Profiles.entries.isEmpty) CheckboxListTile(value: migrate, title: const Text('Usar coleção atual'), onChanged: (v) => update(() => migrate = v ?? false))])), actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Salvar'))])));
+      final ok = await showDialog<bool>(context: context, barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(
+          title: Text(p == null ? 'Criar perfil' : 'Editar perfil'),
+          content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+            ProfileAvatar(photo: photo, size: 96),
+            const SizedBox(height: 8),
+            Wrap(alignment: WrapAlignment.center, children: [
+              TextButton.icon(icon: const Icon(Icons.image_outlined),
+                label: Text(photo == null ? 'Escolher foto' : 'Alterar foto'),
+                onPressed: pickingPhoto ? null : () async {
+                  update(() => pickingPhoto = true);
+                  try {
+                    final value = await pickOptimizedImage(profile: true);
+                    if (ctx.mounted && value != null) update(() => photo = value);
+                  } catch (e) {
+                    message('Falha ao escolher foto: $e');
+                  } finally {
+                    if (ctx.mounted) update(() => pickingPhoto = false);
+                  }
+                }),
+              if (photo != null) TextButton.icon(icon: const Icon(Icons.delete_outline),
+                label: const Text('Remover foto'),
+                onPressed: pickingPhoto ? null : () => update(() => photo = null)),
+            ]),
+            if (pickingPhoto) const LinearProgressIndicator(),
+            TextFormField(initialValue: name, decoration: const InputDecoration(labelText: 'Nome'), onChanged: (v) => name = v),
+            if (p != null) CheckboxListTile(value: change, title: const Text('Alterar ou remover senha'), onChanged: (v) => update(() => change = v ?? false)),
+            if (change) TextField(obscureText: true, onChanged: (v) => password = v, decoration: const InputDecoration(labelText: 'Senha (opcional)')),
+            if (p == null && Profiles.entries.isEmpty) CheckboxListTile(value: migrate, title: const Text('Usar coleção atual'), onChanged: (v) => update(() => migrate = v ?? false)),
+          ])),
+          actions: [TextButton(onPressed: pickingPhoto ? null : () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+            FilledButton(onPressed: pickingPhoto ? null : () => Navigator.pop(ctx, true), child: const Text('Salvar'))],
+        )));
       if (ok != true) return;
       name = name.trim();
       if (name.isEmpty || Profiles.entries.any((e) => e != p && '${e['name']}'.toLowerCase() == name.toLowerCase())) { message('Informe um nome único.'); return; }
       final next = p == null ? <String, dynamic>{'id': newId(), 'name': name} : (Map<String, dynamic>.from(p)..['name'] = name);
+      if (photo == null) { next.remove('photoBase64'); } else { next['photoBase64'] = photo; }
       if (change) await Profiles.password(next, password);
       if (p == null && migrate && Profiles.entries.isEmpty) {
         final old = await Profiles.local('omega_collection.json');
@@ -237,7 +292,7 @@ class _ProfileGateState extends State<ProfileGate> {
     if (opened) return Home(key: ValueKey(Profiles.active?['id'] ?? 'local'), onProfiles: () => setState(() { opened = false; Profiles.active = null; }));
     return Scaffold(appBar: AppBar(title: const Text('OmegaCollection — Perfis')), body: ListView(padding: const EdgeInsets.all(20), children: [
       const Text('Selecione ou gerencie seu perfil', style: TextStyle(fontSize: 22)),
-      for (final p in Profiles.entries) Card(child: ListTile(leading: Icon(p['hash'] == null ? Icons.person_outline : Icons.lock_outline, color: red), title: Text('${p['name']}'), subtitle: Text(p['hash'] == null ? 'Sem senha' : 'Com senha'), onTap: busy ? null : () => select(p), trailing: Row(mainAxisSize: MainAxisSize.min, children: [IconButton(tooltip: 'Editar perfil', onPressed: busy ? null : () => edit(p), icon: const Icon(Icons.edit_outlined)), IconButton(tooltip: 'Excluir perfil', onPressed: busy ? null : () => remove(p), icon: const Icon(Icons.delete_outline))]))),
+      for (final p in Profiles.entries) Card(child: ListTile(leading: ProfileAvatar(photo: p['photoBase64'] as String?), title: Text('${p['name']}'), subtitle: Text(p['hash'] == null ? 'Sem senha' : 'Com senha'), onTap: busy ? null : () => select(p), trailing: Row(mainAxisSize: MainAxisSize.min, children: [IconButton(tooltip: 'Editar perfil', onPressed: busy ? null : () => edit(p), icon: const Icon(Icons.edit_outlined)), IconButton(tooltip: 'Excluir perfil', onPressed: busy ? null : () => remove(p), icon: const Icon(Icons.delete_outline))]))),
       const SizedBox(height: 16), FilledButton.icon(onPressed: busy ? null : () => edit(), icon: const Icon(Icons.add), label: const Text('Criar perfil')),
       if (Profiles.entries.isEmpty) OutlinedButton(onPressed: busy ? null : () => setState(() { Profiles.active = null; opened = true; }), child: const Text('Continuar sem perfil')),
       if (busy) const LinearProgressIndicator(),
@@ -401,7 +456,7 @@ class _HomeState extends State<Home> {
   @override Widget build(BuildContext context) {
     final visibleCategories = categoryDefs.where((c) => c['oculta'] != true && items.any((i) => i['categoria'] == c['id'])).map((e) => e['id'].toString()).toList();
     return Scaffold(appBar: AppBar(title: const Row(mainAxisSize: MainAxisSize.min, children: [Text('Ω', style: TextStyle(color: red, fontSize: 32, fontWeight: FontWeight.bold)), SizedBox(width: 10), Text('OmegaCollection')])),
-      drawer: Drawer(child: SafeArea(child: ListView(children: [ListTile(title: const Text('OmegaCollection'), subtitle: Text(Profiles.active == null ? 'Sua coleção. Seu universo.' : 'Perfil: ${Profiles.active!["name"]}')),
+      drawer: Drawer(child: SafeArea(child: ListView(children: [ListTile(leading: Profiles.active == null ? null : ProfileAvatar(photo: Profiles.active?['photoBase64'] as String?), title: const Text('OmegaCollection'), subtitle: Text(Profiles.active == null ? 'Sua coleção. Seu universo.' : 'Perfil: ${Profiles.active!["name"]}')),
         ListTile(leading: const Icon(Icons.people_outline, color: red), title: const Text('Gerenciar perfis'), onTap: loading || saving ? null : () { Navigator.pop(context); widget.onProfiles(); }),
         ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _export();}),
         ListTile(leading: const Icon(Icons.file_download_outlined, color: red), title: const Text('Importar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _import();}),
@@ -784,7 +839,7 @@ class _EditorState extends State<Editor> {
 
 
 // Resize locally, preserving aspect ratio and transparency. No external service.
-Future<String?> pickOptimizedImage({bool category = false}) async {
+Future<String?> pickOptimizedImage({bool category = false, bool profile = false}) async {
   final result = await FilePicker.platform.pickFiles(
     type: FileType.custom, allowedExtensions: ['png', 'jpg', 'jpeg', 'webp'], withData: true);
   if (result == null) return null;
@@ -799,9 +854,9 @@ Future<String?> pickOptimizedImage({bool category = false}) async {
       if (descriptor.width * descriptor.height > 40000000) {
         throw const FormatException('Imagem com resolução muito alta.');
       }
-      final maxWidth = category ? 640 : 800;
-      final maxHeight = category ? 360 : 1000;
-      final targetBytes = category ? 100 * 1024 : 200 * 1024;
+      final maxWidth = profile ? 256 : (category ? 640 : 800);
+      final maxHeight = profile ? 256 : (category ? 360 : 1000);
+      final targetBytes = profile ? 50 * 1024 : (category ? 100 * 1024 : 200 * 1024);
       final sx = maxWidth / descriptor.width;
       final sy = maxHeight / descriptor.height;
       var scale = sx < sy ? sx : sy;
