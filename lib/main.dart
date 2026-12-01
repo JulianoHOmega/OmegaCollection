@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -327,9 +328,9 @@ class _HomeState extends State<Home> {
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(categoryIcon(category), color: red, size: 34),
+                            Expanded(child: CategoryCover(category: categoryDefs.firstWhere((e) => e['id'] == category))),
                             const SizedBox(height: 8),
-                            Text(categoryDefs.firstWhere((e) => e['id'] == category)['nome'].toString(), style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
+                            Text(categoryDefs.firstWhere((e) => e['id'] == category)['nome'].toString(), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
                             const SizedBox(height: 5),
                             Text(
                               () {
@@ -516,18 +517,12 @@ class _EditorState extends State<Editor> {
   List<Map<String, dynamic>> get customFields => (widget.definition['campos'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
   Future<void> pickCover([String? customId]) async {
     try {
-      final result = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['png', 'jpg', 'jpeg', 'webp'], withData: true);
-      if (result == null) return;
-      final selected = result.files.single;
-      final bytes = selected.bytes ?? (selected.path == null ? null : await File(selected.path!).readAsBytes());
-      if (bytes == null) throw const FormatException('Imagem indisponível.');
-      if (bytes.length > 3 * 1024 * 1024) throw const FormatException('Escolha uma imagem de até 3 MB.');
-      if (mounted) {
-        setState(() {
-          if (customId == null) { capaBase64 = base64Encode(bytes); }
-          else { customSelections[customId] = base64Encode(bytes); }
-        });
-      }
+      final optimized = await pickOptimizedImage();
+      if (optimized == null || !mounted) return;
+      setState(() {
+        if (customId == null) { capaBase64 = optimized; }
+        else { customSelections[customId] = optimized; }
+      });
     } catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Não foi possível selecionar a capa: $e'))); }
   }
   bool showField(String key) => fieldVisible(widget.definition, key);
@@ -585,7 +580,7 @@ class _EditorState extends State<Editor> {
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(label), OutlinedButton.icon(onPressed: () => pickCover(id), icon: const Icon(Icons.image_outlined), label: const Text('Escolher imagem')),
           if (value.isNotEmpty) TextButton(onPressed: () => setState(() => customSelections[id] = ''), child: const Text('Remover imagem')),
-          const Text('PNG, JPG, JPEG ou WebP (até 3 MB).'),
+          const Text('PNG, JPG, JPEG ou WebP (até 20 MB, otimização automática).'),
         ])),
       ]));
     }
@@ -646,7 +641,7 @@ class _EditorState extends State<Editor> {
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             OutlinedButton.icon(onPressed: pickCover, icon: const Icon(Icons.image_outlined), label: const Text('Escolher capa')),
             if (capaBase64.isNotEmpty) TextButton(onPressed: () => setState(() => capaBase64 = ''), child: const Text('Remover capa')),
-            const Text('PNG, JPG ou WebP (até 3 MB). A capa fica dentro do backup JSON.', style: TextStyle(fontSize: 12, color: silver)),
+            const Text('PNG, JPG ou WebP (até 20 MB). Imagem otimizada e incluída no backup JSON.', style: TextStyle(fontSize: 12, color: silver)),
           ]))]), const SizedBox(height: 12),
       ],
       if (customFields.isNotEmpty) ...[const SizedBox(height: 12), const Text('Campos personalizados', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)), const SizedBox(height: 12)],
@@ -658,6 +653,66 @@ class _EditorState extends State<Editor> {
     ]));
 }
 
+
+// Resize locally, preserving aspect ratio and transparency. No external service.
+Future<String?> pickOptimizedImage({bool category = false}) async {
+  final result = await FilePicker.platform.pickFiles(
+    type: FileType.custom, allowedExtensions: ['png', 'jpg', 'jpeg', 'webp'], withData: true);
+  if (result == null) return null;
+  final selected = result.files.single;
+  final bytes = selected.bytes ?? (selected.path == null ? null : await File(selected.path!).readAsBytes());
+  if (bytes == null || bytes.isEmpty) throw const FormatException('Imagem indisponível.');
+  if (bytes.length > 20 * 1024 * 1024) throw const FormatException('Escolha uma imagem de até 20 MB.');
+  final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+  try {
+    final descriptor = await ui.ImageDescriptor.encoded(buffer);
+    try {
+      if (descriptor.width * descriptor.height > 40000000) {
+        throw const FormatException('Imagem com resolução muito alta.');
+      }
+      final maxWidth = category ? 640 : 800;
+      final maxHeight = category ? 360 : 1000;
+      final targetBytes = category ? 100 * 1024 : 200 * 1024;
+      final sx = maxWidth / descriptor.width;
+      final sy = maxHeight / descriptor.height;
+      var scale = sx < sy ? sx : sy;
+      if (scale > 1) { scale = 1; }
+      if (scale == 1 && bytes.length <= targetBytes) return base64Encode(bytes);
+      while (true) {
+        final w = (descriptor.width * scale).round().clamp(1, maxWidth).toInt();
+        final h = (descriptor.height * scale).round().clamp(1, maxHeight).toInt();
+        final codec = await descriptor.instantiateCodec(targetWidth: w, targetHeight: h);
+        try {
+          final frame = await codec.getNextFrame();
+          try {
+            final data = await frame.image.toByteData(format: ui.ImageByteFormat.png);
+            if (data == null) throw const FormatException('Não foi possível converter a imagem.');
+            final optimized = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+            if (optimized.length <= targetBytes) return base64Encode(optimized);
+          } finally { frame.image.dispose(); }
+        } finally { codec.dispose(); }
+        if (w == 1 && h == 1) throw const FormatException('Não foi possível reduzir a imagem.');
+        scale *= 0.8;
+      }
+    } finally { descriptor.dispose(); }
+  } finally { buffer.dispose(); }
+}
+
+class CategoryCover extends StatelessWidget {
+  final Map<String, dynamic> category;
+  const CategoryCover({super.key, required this.category});
+  @override
+  Widget build(BuildContext context) {
+    final fallback = Icon(categoryIcon(category['id'].toString()), color: red, size: 34);
+    final value = '${category['capaBase64'] ?? ''}';
+    if (value.isEmpty) return Center(child: fallback);
+    try {
+      return ClipRRect(borderRadius: BorderRadius.circular(6), child: Image.memory(
+        base64Decode(value), width: double.infinity, height: double.infinity,
+        fit: BoxFit.cover, errorBuilder: (_, __, ___) => Center(child: fallback)));
+    } catch (_) { return Center(child: fallback); }
+  }
+}
 
 class CoverImage extends StatelessWidget {
   final String base64Value;
@@ -690,6 +745,20 @@ class _CategoryManagerState extends State<CategoryManager> {
   Future<void> commit() async {
     await widget.onSave(defs, records);
     if (mounted) setState(() {});
+  }
+  Future<void> changeCategoryCover(Map<String, dynamic> category) async {
+    try {
+      final value = await pickOptimizedImage(category: true);
+      if (value == null || !mounted || !defs.contains(category)) return;
+      category['capaBase64'] = value;
+      await commit();
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Não foi possível selecionar a capa: $e')));
+    }
+  }
+  Future<void> removeCategoryCover(Map<String, dynamic> category) async {
+    category.remove('capaBase64');
+    await commit();
   }
   Future<void> addCategory() async {
     final name = TextEditingController();
@@ -808,7 +877,7 @@ class _CategoryManagerState extends State<CategoryManager> {
       const Text('Personalize as categorias e os campos. Os campos padrão podem ser removidos do formulário e restaurados sem perder os dados.', style: TextStyle(color: silver)),
       const SizedBox(height: 14),
       for (final category in defs) Card(child: ExpansionTile(
-        leading: Icon(categoryIcon(category['id'].toString()), color: red),
+        leading: SizedBox(width: 48, height: 40, child: CategoryCover(category: category)),
         title: Text(category['nome'].toString()),
         subtitle: Text('${category['padrao'] == true ? 'Padrão' : 'Personalizada'} · ${records.where((e) => e['categoria'] == category['id']).length} registros${category['oculta'] == true ? ' · Oculta' : ''}'),
         children: [
@@ -819,6 +888,16 @@ class _CategoryManagerState extends State<CategoryManager> {
               label: Text(category['oculta'] == true ? 'Mostrar' : 'Ocultar')),
             TextButton.icon(onPressed: () => removeCategory(category), icon: const Icon(Icons.delete_outline, color: red), label: const Text('Excluir', style: TextStyle(color: red))),
           ]),
+          Padding(padding: const EdgeInsets.all(12), child: Column(children: [
+            if ('${category['capaBase64'] ?? ''}'.isNotEmpty)
+              SizedBox(width: 240, height: 135, child: CategoryCover(category: category)),
+            Wrap(alignment: WrapAlignment.center, children: [
+              TextButton.icon(onPressed: () => changeCategoryCover(category), icon: const Icon(Icons.image_outlined),
+                label: Text('${category['capaBase64'] ?? ''}'.isEmpty ? 'Escolher capa' : 'Alterar capa')),
+              if ('${category['capaBase64'] ?? ''}'.isNotEmpty)
+                TextButton.icon(onPressed: () => removeCategoryCover(category), icon: const Icon(Icons.delete_outline), label: const Text('Remover capa')),
+            ]),
+          ])),
           for (final entry in standardFields(category['id'].toString()).entries) ListTile(
             title: Text(entry.value),
             subtitle: Text(fieldVisible(category, entry.key) ? 'Campo padrão' : 'Campo padrão · Removido do formulário'),
