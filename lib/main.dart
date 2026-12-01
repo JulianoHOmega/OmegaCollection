@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'package:cryptography/cryptography.dart';
 import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -75,7 +77,8 @@ class Store {
   static Future<File> get file async {
     final dir = await getApplicationSupportDirectory();
     await dir.create(recursive: true);
-    return File('${dir.path}${Platform.pathSeparator}omega_collection.json');
+    final id = Profiles.active?['id'];
+    return File('${dir.path}${Platform.pathSeparator}${id == null ? 'omega_collection.json' : 'perfil_$id.json'}');
   }
   static Map<String, dynamic> decode(String source) {
     final root = jsonDecode(source);
@@ -117,6 +120,131 @@ class Store {
   }
 }
 
+class Profiles {
+  static List<Map<String, dynamic>> entries = [];
+  static Map<String, dynamic>? active;
+  static Future<File> local(String name) async {
+    final dir = await getApplicationSupportDirectory();
+    await dir.create(recursive: true);
+    return File('${dir.path}${Platform.pathSeparator}$name');
+  }
+  static Future<void> load() async {
+    final f = await local('profiles.json');
+    if (await f.exists()) {
+      entries = (jsonDecode(await f.readAsString()) as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    }
+  }
+  static Future<void> save() async {
+    final f = await local('profiles.json');
+    await f.writeAsString(const JsonEncoder.withIndent('  ').convert(entries), flush: true);
+  }
+  static String slug(String name) {
+    final s = name.replaceAll(RegExp(r'[^a-zA-Z0-9_-]+'), '_');
+    return s.isEmpty ? 'Perfil' : s;
+  }
+  static String get backupName => active == null ? 'OmegaCollection.json' : 'OmegaCollection_${slug(active!['name'] as String)}.json';
+  static Future<String> digest(String password, String salt) async {
+    final key = await Pbkdf2(macAlgorithm: Hmac.sha256(), iterations: 600000, bits: 256).deriveKey(secretKey: SecretKey(utf8.encode(password)), nonce: base64Decode(salt));
+    return base64Encode(await key.extractBytes());
+  }
+  static Future<void> password(Map<String, dynamic> p, String value) async {
+    if (value.isEmpty) { p.remove('salt'); p.remove('hash'); return; }
+    final random = Random.secure();
+    final salt = base64Encode(List<int>.generate(16, (_) => random.nextInt(256)));
+    p['salt'] = salt;
+    p['hash'] = await digest(value, salt);
+  }
+}
+
+class ProfileGate extends StatefulWidget {
+  const ProfileGate({super.key});
+  @override State<ProfileGate> createState() => _ProfileGateState();
+}
+class _ProfileGateState extends State<ProfileGate> {
+  bool ready = false, opened = false, busy = false;
+  String? error;
+  @override void initState() { super.initState(); initialize(); }
+  Future<void> initialize() async {
+    try {
+      await Profiles.load();
+      if (!mounted) return;
+      setState(() {
+        ready = true;
+        opened = Profiles.entries.isEmpty || (Profiles.entries.length == 1 && Profiles.entries.single['hash'] == null);
+        Profiles.active = opened && Profiles.entries.isNotEmpty ? Profiles.entries.single : null;
+      });
+    } catch (e) { if (mounted) setState(() { error = '$e'; ready = true; }); }
+  }
+  void message(String s) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s))); }
+  Future<bool> unlock(Map<String, dynamic> p) async {
+    if (p['hash'] == null) return true;
+    String value = '';
+    final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(title: Text('Senha de ${p['name']}'), content: TextField(obscureText: true, autofocus: true, onChanged: (v) => value = v, decoration: const InputDecoration(labelText: 'Senha')), actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Entrar'))]));
+    if (ok != true) return false;
+    final valid = await Profiles.digest(value, p['salt'] as String) == p['hash'];
+    if (!valid) message('Senha incorreta.');
+    return valid;
+  }
+  Future<void> select(Map<String, dynamic> p) async {
+    if (busy) return;
+    setState(() => busy = true);
+    try { if (await unlock(p) && mounted) setState(() { Profiles.active = p; opened = true; }); }
+    catch (e) { message('$e'); }
+    finally { if (mounted) setState(() => busy = false); }
+  }
+  Future<void> edit([Map<String, dynamic>? p]) async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      if (p != null && !await unlock(p)) return;
+      if (!mounted) return;
+      String name = p?['name'] as String? ?? '', password = '';
+      bool change = p == null, migrate = Profiles.entries.isEmpty;
+      final ok = await showDialog<bool>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(title: Text(p == null ? 'Criar perfil' : 'Editar perfil'), content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [TextFormField(initialValue: name, decoration: const InputDecoration(labelText: 'Nome'), onChanged: (v) => name = v), if (p != null) CheckboxListTile(value: change, title: const Text('Alterar ou remover senha'), onChanged: (v) => update(() => change = v ?? false)), if (change) TextField(obscureText: true, onChanged: (v) => password = v, decoration: const InputDecoration(labelText: 'Senha (opcional)')), if (p == null && Profiles.entries.isEmpty) CheckboxListTile(value: migrate, title: const Text('Usar coleção atual'), onChanged: (v) => update(() => migrate = v ?? false))])), actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Salvar'))])));
+      if (ok != true) return;
+      name = name.trim();
+      if (name.isEmpty || Profiles.entries.any((e) => e != p && '${e['name']}'.toLowerCase() == name.toLowerCase())) { message('Informe um nome único.'); return; }
+      final next = p == null ? <String, dynamic>{'id': newId(), 'name': name} : (Map<String, dynamic>.from(p)..['name'] = name);
+      if (change) await Profiles.password(next, password);
+      if (p == null && migrate && Profiles.entries.isEmpty) {
+        final old = await Profiles.local('omega_collection.json');
+        if (await old.exists()) await old.copy((await Profiles.local('perfil_${next['id']}.json')).path);
+      }
+      final previous = List<Map<String, dynamic>>.from(Profiles.entries);
+      if (p == null) { Profiles.entries.add(next); } else { Profiles.entries[Profiles.entries.indexOf(p)] = next; }
+      try { await Profiles.save(); } catch (_) { Profiles.entries = previous; rethrow; }
+      if (mounted) setState(() {});
+    } catch (e) { message('Falha ao salvar perfil: $e'); }
+    finally { if (mounted) setState(() => busy = false); }
+  }
+  Future<void> remove(Map<String, dynamic> p) async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      if (!await unlock(p) || !mounted) return;
+      final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(title: Text('Excluir ${p['name']}?'), content: const Text('O perfil será removido da seleção. O JSON local será preservado para recuperação manual.'), actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir'))]));
+      if (ok != true) return;
+      final previous = List<Map<String, dynamic>>.from(Profiles.entries);
+      Profiles.entries.remove(p);
+      try { await Profiles.save(); } catch (_) { Profiles.entries = previous; rethrow; }
+      if (mounted) setState(() {});
+    } catch (e) { message('$e'); }
+    finally { if (mounted) setState(() => busy = false); }
+  }
+  @override Widget build(BuildContext context) {
+    if (!ready) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (error != null) return Scaffold(body: Center(child: Text('Erro ao carregar perfis: $error')));
+    if (opened) return Home(key: ValueKey(Profiles.active?['id'] ?? 'local'), onProfiles: () => setState(() { opened = false; Profiles.active = null; }));
+    return Scaffold(appBar: AppBar(title: const Text('OmegaCollection — Perfis')), body: ListView(padding: const EdgeInsets.all(20), children: [
+      const Text('Selecione ou gerencie seu perfil', style: TextStyle(fontSize: 22)),
+      for (final p in Profiles.entries) Card(child: ListTile(leading: Icon(p['hash'] == null ? Icons.person_outline : Icons.lock_outline, color: red), title: Text('${p['name']}'), subtitle: Text(p['hash'] == null ? 'Sem senha' : 'Com senha'), onTap: busy ? null : () => select(p), trailing: Row(mainAxisSize: MainAxisSize.min, children: [IconButton(tooltip: 'Editar perfil', onPressed: busy ? null : () => edit(p), icon: const Icon(Icons.edit_outlined)), IconButton(tooltip: 'Excluir perfil', onPressed: busy ? null : () => remove(p), icon: const Icon(Icons.delete_outline))]))),
+      const SizedBox(height: 16), FilledButton.icon(onPressed: busy ? null : () => edit(), icon: const Icon(Icons.add), label: const Text('Criar perfil')),
+      if (Profiles.entries.isEmpty) OutlinedButton(onPressed: busy ? null : () => setState(() { Profiles.active = null; opened = true; }), child: const Text('Continuar sem perfil')),
+      if (busy) const LinearProgressIndicator(),
+    ]));
+  }
+}
+
 class OmegaApp extends StatelessWidget {
   const OmegaApp({super.key});
   @override Widget build(BuildContext context) => MaterialApp(
@@ -144,10 +272,10 @@ class OmegaApp extends StatelessWidget {
       outlinedButtonTheme: OutlinedButtonThemeData(style: OutlinedButton.styleFrom(foregroundColor: red, side: const BorderSide(color: red))),
       cardTheme: CardThemeData(color: const Color(0xFF22252D)),
       inputDecorationTheme: const InputDecorationTheme(border: OutlineInputBorder())),
-    home: const Home());
+    home: const ProfileGate());
 }
 
-class Home extends StatefulWidget { const Home({super.key}); @override State<Home> createState() => _HomeState(); }
+class Home extends StatefulWidget { final VoidCallback onProfiles; const Home({super.key, required this.onProfiles}); @override State<Home> createState() => _HomeState(); }
 class _HomeState extends State<Home> {
   List<Map<String, dynamic>> items = [];
   List<Map<String, dynamic>> categoryDefs = categories.map(defaultCategory).toList();
@@ -189,7 +317,7 @@ class _HomeState extends State<Home> {
   Future<void> _export() async {
     try {
       final bytes = utf8.encode(Store.encode(items, categoryDefs));
-      final result = await FilePicker.platform.saveFile(dialogTitle: 'Exportar coleção', fileName: 'omega_collection_backup.json', type: FileType.custom, allowedExtensions: ['json'], bytes: Uint8List.fromList(bytes));
+      final result = await FilePicker.platform.saveFile(dialogTitle: 'Exportar coleção', fileName: Profiles.backupName, type: FileType.custom, allowedExtensions: ['json'], bytes: Uint8List.fromList(bytes));
       if (result == null) return;
       if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
         final path = result.toLowerCase().endsWith('.json') ? result : '$result.json';
@@ -273,7 +401,8 @@ class _HomeState extends State<Home> {
   @override Widget build(BuildContext context) {
     final visibleCategories = categoryDefs.where((c) => c['oculta'] != true && items.any((i) => i['categoria'] == c['id'])).map((e) => e['id'].toString()).toList();
     return Scaffold(appBar: AppBar(title: const Row(mainAxisSize: MainAxisSize.min, children: [Text('Ω', style: TextStyle(color: red, fontSize: 32, fontWeight: FontWeight.bold)), SizedBox(width: 10), Text('OmegaCollection')])),
-      drawer: Drawer(child: SafeArea(child: ListView(children: [const ListTile(title: Text('OmegaCollection'), subtitle: Text('Sua coleção. Seu universo.')),
+      drawer: Drawer(child: SafeArea(child: ListView(children: [ListTile(title: const Text('OmegaCollection'), subtitle: Text(Profiles.active == null ? 'Sua coleção. Seu universo.' : 'Perfil: ${Profiles.active!["name"]}')),
+        ListTile(leading: const Icon(Icons.people_outline, color: red), title: const Text('Gerenciar perfis'), onTap: loading || saving ? null : () { Navigator.pop(context); widget.onProfiles(); }),
         ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _export();}),
         ListTile(leading: const Icon(Icons.file_download_outlined, color: red), title: const Text('Importar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _import();}),
         const Divider(),
