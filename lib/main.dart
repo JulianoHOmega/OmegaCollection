@@ -534,9 +534,7 @@ class _HomeState extends State<Home> {
         ] else if (selectedCategory == null) ...[
           // Pesquisa global: procura registros em todas as categorias.
           // Evita pesquisar a capa em base64, que não é texto do registro.
-          for (final item in items.where((e) => categoryDefs.any((c) => c['id'] == e['categoria'] && c['oculta'] != true) && e.entries.any((entry) =>
-              entry.key != 'capaBase64' &&
-              entry.value.toString().toLowerCase().contains(search.trim()))))
+          for (final item in items.where((e) => categoryDefs.any((c) => c['id'] == e['categoria'] && c['oculta'] != true) && matchesRecord(e)))
             Card(child: ListTile(
               leading: CoverImage(base64Value: fieldVisible(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
               title: Text(_title(item)),
@@ -563,15 +561,13 @@ class _HomeState extends State<Home> {
                 ],
               ),
             )),
-          if (!items.any((e) => categoryDefs.any((c) => c['id'] == e['categoria'] && c['oculta'] != true) && e.entries.any((entry) =>
-              entry.key != 'capaBase64' &&
-              entry.value.toString().toLowerCase().contains(search.trim()))))
+          if (!items.any((e) => categoryDefs.any((c) => c['id'] == e['categoria'] && c['oculta'] != true) && matchesRecord(e)))
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 48),
               child: Center(child: Text('Nenhum registro encontrado.')),
             ),
         ] else ...[
-          for (final item in items.where((e) => e['categoria'] == selectedCategory && e.values.toString().toLowerCase().contains(search)))
+          for (final item in items.where((e) => e['categoria'] == selectedCategory && matchesRecord(e)))
             Card(child: ListTile(
               leading: CoverImage(base64Value: fieldVisible(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
               title: Text(_title(item)), subtitle: _recordSubtitle(item),
@@ -584,11 +580,30 @@ class _HomeState extends State<Home> {
       ]));
   }
 
+  bool matchesRecord(Map<String, dynamic> item) {
+    final query = search.trim();
+    if (query.isEmpty) return true;
+    final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria'], orElse: () => <String, dynamic>{});
+    final images = (def['campos'] as List? ?? []).where((f) => f is Map && f['tipo'] == 'Imagem').map((f) => f['id']).toSet();
+    bool matches(dynamic v) {
+      if (v is Map) {
+        if (v['tipo'] == 'tabela') return matches(v['dados']);
+        return v.values.any(matches);
+      }
+      if (v is List) return v.any(matches);
+      return v != null && v.toString().toLowerCase().contains(query);
+    }
+    return item.entries.any((e) {
+      if (e.key == 'capaBase64') return false;
+      if (e.key == 'personalizados' && e.value is Map) return (e.value as Map).entries.any((c) => !images.contains(c.key) && matches(c.value));
+      return matches(e.value);
+    });
+  }
   Iterable<String> textualCustomValues(Map<String, dynamic> item) sync* {
     final values = item['personalizados'];
     if (values is! Map) return;
     final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria'], orElse: () => <String, dynamic>{});
-    final imageIds = (def['campos'] as List? ?? []).where((f) => f is Map && (f['tipo'] == 'Imagem' || f['tipo'] == 'Avaliação')).map((f) => f['id']).toSet();
+    final imageIds = (def['campos'] as List? ?? []).where((f) => f is Map && (f['tipo'] == 'Imagem' || f['tipo'] == 'Avaliação' || f['tipo'] == 'Tabela')).map((f) => f['id']).toSet();
     for (final entry in values.entries) {
       if (!imageIds.contains(entry.key)) yield entry.value.toString();
     }
@@ -640,6 +655,98 @@ class CollectionDateFormatter extends TextInputFormatter {
   }
 }
 
+int tableLimit(dynamic value, int fallback, int max) => (int.tryParse('$value') ?? fallback).clamp(1, max).toInt();
+
+Map<String, dynamic> tableData(Map<String, dynamic> field, dynamic value) {
+  final old = value is Map ? value : <String, dynamic>{};
+  final rows = tableLimit(old['linhas'] ?? field['linhas'], 5, 100);
+  final cols = tableLimit(old['colunas'] ?? field['colunas'], 3, 20);
+  final data = old['dados'] is List ? old['dados'] as List : [];
+  final widths = old['larguras'] is List ? old['larguras'] as List : [];
+  return {'tipo': 'tabela', 'linhas': rows, 'colunas': cols,
+    'cabecalho': (old['cabecalho'] ?? field['cabecalho']) == true,
+    'larguras': List.generate(cols, (c) => c < widths.length ? (double.tryParse('${widths[c]}') ?? 140).clamp(80, 500).toDouble() : 140.0),
+    'dados': List.generate(rows, (r) => List.generate(cols, (c) {
+      final row = r < data.length ? data[r] : null;
+      return row is List && c < row.length ? '${row[c] ?? ''}' : '';
+    }))};
+}
+
+bool tableFilled(dynamic value) => value is Map && value['dados'] is List &&
+    (value['dados'] as List).any((r) => r is List && r.any((c) => '$c'.trim().isNotEmpty));
+
+class CollectionTableEditor extends StatefulWidget {
+  final String label;
+  final Map<String, dynamic> value;
+  const CollectionTableEditor({super.key, required this.label, required this.value});
+  @override State<CollectionTableEditor> createState() => _CollectionTableEditorState();
+}
+class _CollectionTableEditorState extends State<CollectionTableEditor> {
+  late final List<List<String>> data;
+  late final List<double> widths;
+  late bool header;
+  final horizontal = ScrollController();
+  final vertical = ScrollController();
+  int revision = 0;
+  @override void initState() {
+    super.initState();
+    final copy = tableData({}, widget.value);
+    data = (copy['dados'] as List).map((r) => List<String>.from(r as List)).toList();
+    widths = List<double>.from(copy['larguras'] as List);
+    header = copy['cabecalho'] == true;
+  }
+  @override void dispose() { horizontal.dispose(); vertical.dispose(); super.dispose(); }
+  Future<bool> confirm(String label) async => await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+    title: Text('Excluir $label?'), content: const Text('Os dados preenchidos serão perdidos.'),
+    actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir'))])) == true;
+  Future<void> removeRow(int r) async {
+    if (data.length <= 1) return;
+    if (data[r].any((v) => v.isNotEmpty) && !await confirm('linha ${r + 1}')) return;
+    if (!mounted) return;
+    setState(() { data.removeAt(r); revision++; });
+  }
+  Future<void> removeColumn(int c) async {
+    if (widths.length <= 1) return;
+    if (data.any((r) => r[c].isNotEmpty) && !await confirm('coluna ${c + 1}')) return;
+    if (!mounted) return;
+    setState(() { for (final r in data) { r.removeAt(c); } widths.removeAt(c); revision++; });
+  }
+  Future<void> resizeColumn(int c) async {
+    var width = widths[c];
+    final result = await showDialog<double>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(
+      title: Text('Largura da coluna ${c + 1}'), content: Slider(value: width, min: 80, max: 500, divisions: 42, label: '${width.round()}', onChanged: (v) => update(() => width = v)),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, width), child: const Text('Aplicar'))])));
+    if (result != null && mounted) setState(() => widths[c] = result);
+  }
+  void save() => Navigator.pop(context, <String, dynamic>{'tipo': 'tabela', 'linhas': data.length, 'colunas': widths.length, 'cabecalho': header, 'larguras': widths, 'dados': data});
+  @override Widget build(BuildContext context) {
+    final totalWidth = widths.fold<double>(56, (sum, w) => sum + w);
+    return Scaffold(appBar: AppBar(title: Text(widget.label), actions: [TextButton(onPressed: save, child: const Text('Aplicar'))]),
+      body: Column(children: [
+        Padding(padding: const EdgeInsets.all(8), child: Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          Text('${data.length} linhas × ${widths.length} colunas'),
+          OutlinedButton(onPressed: data.length >= 100 ? null : () => setState(() => data.add(List<String>.filled(widths.length, '', growable: true))), child: const Text('+ Linha')),
+          OutlinedButton(onPressed: widths.length >= 20 ? null : () => setState(() { widths.add(140); for (final r in data) { r.add(''); } }), child: const Text('+ Coluna')),
+          FilterChip(label: const Text('Primeira linha como cabeçalho'), selected: header, onSelected: (v) => setState(() => header = v)),
+        ])),
+        Expanded(child: Scrollbar(controller: horizontal, thumbVisibility: true, notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+          child: SingleChildScrollView(controller: horizontal, scrollDirection: Axis.horizontal, child: SizedBox(width: totalWidth, child: Column(children: [
+            Row(children: [const SizedBox(width: 56), for (var c = 0; c < widths.length; c++) SizedBox(width: widths[c], child: PopupMenuButton<String>(
+              tooltip: 'Opções da coluna ${c + 1}', onSelected: (v) { if (v == 'width') { resizeColumn(c); } else { removeColumn(c); } },
+              itemBuilder: (_) => [const PopupMenuItem(value: 'width', child: Text('Ajustar largura')), PopupMenuItem(value: 'delete', enabled: widths.length > 1, child: const Text('Excluir coluna'))],
+              child: Padding(padding: const EdgeInsets.all(8), child: Text('Coluna ${c + 1} ▾', overflow: TextOverflow.ellipsis))))]),
+            Expanded(child: Scrollbar(controller: vertical, thumbVisibility: true, child: ListView.builder(controller: vertical, itemCount: data.length, itemBuilder: (ctx, r) => Row(key: ValueKey('$revision:$r'), children: [
+              SizedBox(width: 56, child: PopupMenuButton<String>(tooltip: 'Opções da linha ${r + 1}', onSelected: (_) => removeRow(r), itemBuilder: (_) => [PopupMenuItem(value: 'delete', enabled: data.length > 1, child: const Text('Excluir linha'))], child: Center(child: Text('${r + 1} ▾')))),
+              for (var c = 0; c < widths.length; c++) SizedBox(width: widths[c], child: Padding(padding: const EdgeInsets.all(2), child: TextFormField(
+                key: ValueKey('$revision:$r:$c'), initialValue: data[r][c], onChanged: (v) => data[r][c] = v,
+                style: TextStyle(fontWeight: header && r == 0 ? FontWeight.bold : FontWeight.normal),
+                decoration: InputDecoration(isDense: true, filled: header && r == 0, border: const OutlineInputBorder()), maxLines: 1))),
+            ])))),
+          ]))))),
+      ]), bottomNavigationBar: SafeArea(child: Padding(padding: const EdgeInsets.all(8), child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancelar')), FilledButton(onPressed: save, child: const Text('Aplicar tabela'))]))));
+  }
+}
+
 class Editor extends StatefulWidget {
   final String category; final Map<String, dynamic>? existing; final Map<String, dynamic> definition;
   const Editor({super.key, required this.category, required this.definition, this.existing});
@@ -652,6 +759,7 @@ class _EditorState extends State<Editor> {
   String capaBase64 = '';
   final Map<String, TextEditingController> customControllers = {};
   final Map<String, String> customSelections = {};
+  final Map<String, Map<String, dynamic>> customTables = {};
   final Map<String, String> currencies = {};
   static const currencyOptions = ['R\$', 'US\$', '€', '£', '¥', 'CHF', 'ARS'];
   void loadMoney(String id, TextEditingController controller) {
@@ -691,7 +799,7 @@ class _EditorState extends State<Editor> {
     }
     final values = old['personalizados'];
     if (values is Map) {
-      for (final field in customFields.where((f) => f['tipo'] != 'Imagem')) {
+      for (final field in customFields.where((f) => f['tipo'] != 'Imagem' && f['tipo'] != 'Tabela')) {
         final value = '${values[field['id']] ?? ''}'.trim();
         if (value.isNotEmpty) { return value; }
       }
@@ -723,6 +831,7 @@ class _EditorState extends State<Editor> {
       final id = f['id'].toString();
       customControllers[id] = TextEditingController(text: '${oldCustom[id] ?? ''}');
       customSelections[id] = '${oldCustom[id] ?? ''}';
+      if (f['tipo'] == 'Tabela') { customTables[id] = tableData(f, oldCustom[id]); }
       if (f['tipo'] == 'Dinheiro') { loadMoney(id, customControllers[id]!); }
     }
     seasons = (old['temporadas'] as List? ?? []).map((e) => Map<String, String>.from((e as Map).map((k, v) => MapEntry('$k', '$v')))).toList();
@@ -755,6 +864,13 @@ class _EditorState extends State<Editor> {
     final id = field['id'].toString();
     final type = field['tipo'].toString();
     final label = field['nome'].toString();
+    if (type == 'Tabela') {
+      final value = customTables[id]!;
+      return Card(child: ListTile(title: Text(label), subtitle: Text('${value['linhas']} linhas × ${value['colunas']} colunas'), trailing: const Icon(Icons.table_chart_outlined), onTap: () async {
+        final result = await Navigator.push<Map<String, dynamic>>(context, MaterialPageRoute(builder: (_) => CollectionTableEditor(label: label, value: value)));
+        if (result != null && mounted) setState(() => customTables[id] = result);
+      }));
+    }
     if (type == 'Avaliação') { return ratingInput(label, ratingValue(customSelections[id]), (v) => setState(() => customSelections[id] = v == 0 ? '' : '$v')); }
     if (type == 'Dinheiro') { return moneyInput(id, label, customControllers[id]!); }
     if (type == 'Imagem') {
@@ -787,8 +903,8 @@ class _EditorState extends State<Editor> {
   }
   void save() {
     final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.key == 'preco' && widget.category == 'Jogos' ? moneyValue('preco', e.value) : e.value.text.trim()};
-    final personalized = <String, dynamic>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Avaliação' ? ratingValue(customSelections[f['id'].toString()]) : f['tipo'] == 'Dinheiro' ? moneyValue(f['id'].toString(), customControllers[f['id'].toString()]!) : f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
-    final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v is int ? v > 0 : v.toString().isNotEmpty);
+    final personalized = <String, dynamic>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Tabela' ? customTables[f['id'].toString()] : f['tipo'] == 'Avaliação' ? ratingValue(customSelections[f['id'].toString()]) : f['tipo'] == 'Dinheiro' ? moneyValue(f['id'].toString(), customControllers[f['id'].toString()]!) : f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
+    final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v is Map ? tableFilled(v) : v is int ? v > 0 : v != null && v.toString().isNotEmpty);
     if (!hasText && formato.isEmpty && ratingValue(avaliacao) == 0 && situacao.isEmpty && seasons.isEmpty && capaBase64.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Preencha ao menos um campo.'))); return;
     }
@@ -990,14 +1106,23 @@ class _CategoryManagerState extends State<CategoryManager> {
     final name = TextEditingController();
     final options = TextEditingController();
     String type = 'Texto';
+    int rows = 5, cols = 3;
+    bool header = false;
     final result = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(
       title: const Text('Novo campo'),
       content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
         TextField(controller: name, decoration: const InputDecoration(labelText: 'Nome do campo (ex.: Local)')),
         const SizedBox(height: 12),
         DropdownButtonFormField<String>(initialValue: type, decoration: const InputDecoration(labelText: 'Tipo'),
-          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro', 'Avaliação'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro', 'Avaliação', 'Tabela'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
           onChanged: (v) => update(() => type = v ?? 'Texto')),
+        if (type == 'Tabela') ...[
+          const SizedBox(height: 12),
+          DropdownButtonFormField<int>(initialValue: rows, decoration: const InputDecoration(labelText: 'Linhas iniciais'), items: List.generate(100, (i) => DropdownMenuItem(value: i + 1, child: Text('${i + 1}'))), onChanged: (v) => update(() => rows = v ?? 5)),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<int>(initialValue: cols, decoration: const InputDecoration(labelText: 'Colunas iniciais'), items: List.generate(20, (i) => DropdownMenuItem(value: i + 1, child: Text('${i + 1}'))), onChanged: (v) => update(() => cols = v ?? 3)),
+          SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Primeira linha como cabeçalho'), value: header, onChanged: (v) => update(() => header = v)),
+        ],
         if (type == 'Seleção') ...[const SizedBox(height: 12), TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)'))],
       ])),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
@@ -1005,7 +1130,7 @@ class _CategoryManagerState extends State<CategoryManager> {
           final label = name.text.trim();
           final opts = options.text.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList();
           if (label.isEmpty || (type == 'Seleção' && opts.isEmpty)) return;
-          Navigator.pop(ctx, {'id': 'field_${newId()}', 'nome': label, 'tipo': type, 'opcoes': opts});
+          Navigator.pop(ctx, {'id': 'field_${newId()}', 'nome': label, 'tipo': type, 'opcoes': opts, if (type == 'Tabela') ...{'linhas': rows, 'colunas': cols, 'cabecalho': header}});
         }, child: const Text('Adicionar'))],
     )));
     name.dispose(); options.dispose();
