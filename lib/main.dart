@@ -437,6 +437,40 @@ class _HomeState extends State<Home> {
     for (final c in controllers.values) { c.dispose(); }
     if (result != null && mounted) setState(() => filters[category] = result);
   }
+  String get viewMode => selectedCategory == null ? 'lista' : '${categoryDefs.firstWhere((c) => c['id'] == selectedCategory)['visualizacao'] ?? 'lista'}';
+  Future<void> changeView(String mode) async {
+    final category = selectedCategory;
+    if (category == null) return;
+    await _persist(items, categoryDefs.map((c) => c['id'] == category ? {...c, 'visualizacao': mode} : c).toList());
+  }
+  Widget recordsView() {
+    final records = displayedRecords;
+    if (viewMode == 'galeria') {
+      return LayoutBuilder(builder: (ctx, constraints) => GridView.builder(
+        shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (constraints.maxWidth / 210).floor().clamp(1, 6).toInt(), mainAxisExtent: 280, crossAxisSpacing: 8, mainAxisSpacing: 8),
+        itemCount: records.length, itemBuilder: (ctx, index) {
+          final item = records[index];
+          final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria']);
+          return Card(child: InkWell(onTap: saving ? null : () => _edit('${item['categoria']}', item), child: Column(children: [
+            const SizedBox(height: 8), CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 150),
+            Padding(padding: const EdgeInsets.all(6), child: Text(_title(item), maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center)),
+            const Spacer(), recordActions(item),
+          ])));
+        }));
+    }
+    if (viewMode == 'planilha' && selectedCategory != null) {
+      final fields = fieldOptions(selectedCategory!);
+      return SingleChildScrollView(scrollDirection: Axis.horizontal, child: DataTable(
+        columns: [for (final label in fields.values) DataColumn(label: Text(label)), const DataColumn(label: Text('Ações'))],
+        rows: [for (final item in records) DataRow(cells: [
+          for (final key in fields.keys) DataCell(ConstrainedBox(constraints: const BoxConstraints(maxWidth: 220), child: Text(key == 'nome' ? _title(item) : filterText(fieldValue(item, key)), maxLines: 2, overflow: TextOverflow.ellipsis)), onTap: saving ? null : () => _edit('${item['categoria']}', item)),
+          DataCell(recordActions(item)),
+        ])],
+      ));
+    }
+    return Column(children: [for (final item in records) recordCard(item)]);
+  }
   Widget recordControls() {
     final options = <String, String>{'original': 'Ordem original', 'title': 'Nome', 'created': 'Data de criação', 'avaliacao': 'Avaliação', if (selectedCategory != null) ...fieldOptions(selectedCategory!, numeric: true)};
     return Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
@@ -444,9 +478,23 @@ class _HomeState extends State<Home> {
       if (selectedCategory != null || favoritesOnly || search.trim().isNotEmpty) ...[
         DropdownButton<String>(value: options.containsKey(sortBy[scope]) ? sortBy[scope] : 'original', items: options.entries.map((e) => DropdownMenuItem(value: e.key, child: Text(e.value))).toList(), onChanged: (v) => setState(() => sortBy[scope] = v ?? 'original')),
         IconButton(tooltip: 'Inverter ordem', onPressed: () => setState(() => descending[scope] = !(descending[scope] ?? false)), icon: Icon(descending[scope] == true ? Icons.arrow_downward : Icons.arrow_upward)),
+        if (selectedCategory != null) DropdownButton<String>(value: ['lista', 'galeria', 'planilha'].contains(viewMode) ? viewMode : 'lista', items: const [DropdownMenuItem(value: 'lista', child: Text('Lista')), DropdownMenuItem(value: 'galeria', child: Text('Galeria')), DropdownMenuItem(value: 'planilha', child: Text('Planilha'))], onChanged: saving ? null : (v) { if (v != null) changeView(v); }),
         if (selectedCategory != null) OutlinedButton.icon(onPressed: configureFilters, icon: const Icon(Icons.filter_list), label: Text('Filtros (${filters[scope]?.length ?? 0})')),
       ],
     ]);
+  }
+  Widget recordActions(Map<String, dynamic> item) {
+    final category = '${item['categoria']}';
+    final site = category == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty;
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+        IconButton(tooltip: item['favorito'] == true ? 'Remover dos favoritos' : 'Adicionar aos favoritos', icon: Icon(item['favorito'] == true ? Icons.favorite : Icons.favorite_border, color: red), onPressed: saving ? null : () => toggleFavorite(item)),
+        PopupMenuButton<String>(enabled: !saving, onSelected: (choice) {
+          if (choice == 'edit') _edit(category, item);
+          if (choice == 'duplicate') duplicateRecord(item);
+          if (choice == 'delete') _delete(item);
+          if (choice == 'open') _openSite('${item['site']}');
+        }, itemBuilder: (_) => [const PopupMenuItem(value: 'edit', child: Text('Editar')), const PopupMenuItem(value: 'duplicate', child: Text('Duplicar registro')), if (site) const PopupMenuItem(value: 'open', child: Text('Abrir no navegador')), const PopupMenuItem(value: 'delete', child: Text('Excluir'))]),
+      ]);
   }
   Widget recordCard(Map<String, dynamic> item) {
     final category = '${item['categoria']}';
@@ -456,15 +504,7 @@ class _HomeState extends State<Home> {
       leading: CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
       title: Text(_title(item)), subtitle: _recordSubtitle(item, global: selectedCategory == null),
       onTap: saving ? null : () { if (site) { _openSite('${item['site']}'); } else { _edit(category, item); } },
-      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-        IconButton(tooltip: item['favorito'] == true ? 'Remover dos favoritos' : 'Adicionar aos favoritos', icon: Icon(item['favorito'] == true ? Icons.favorite : Icons.favorite_border, color: red), onPressed: saving ? null : () => toggleFavorite(item)),
-        PopupMenuButton<String>(enabled: !saving, onSelected: (choice) {
-          if (choice == 'edit') _edit(category, item);
-          if (choice == 'duplicate') duplicateRecord(item);
-          if (choice == 'delete') _delete(item);
-          if (choice == 'open') _openSite('${item['site']}');
-        }, itemBuilder: (_) => [const PopupMenuItem(value: 'edit', child: Text('Editar')), const PopupMenuItem(value: 'duplicate', child: Text('Duplicar registro')), if (site) const PopupMenuItem(value: 'open', child: Text('Abrir no navegador')), const PopupMenuItem(value: 'delete', child: Text('Excluir'))]),
-      ]),
+      trailing: recordActions(item),
     ));
   }
 
@@ -665,7 +705,7 @@ class _HomeState extends State<Home> {
             ),
           ),
         ] else ...[
-          for (final item in displayedRecords) recordCard(item),
+          recordsView(),
           if (displayedRecords.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 48), child: Center(child: Text('Nenhum registro encontrado.'))),
         ]
       ]));
@@ -971,7 +1011,7 @@ class _EditorState extends State<Editor> {
       ]));
     }
     if (type == 'Caixa de seleção') {
-      return CheckboxListTile(contentPadding: EdgeInsets.zero, title: Text(label), subtitle: Text(checkValues[id] == null ? 'Não informado' : checkValues[id]! ? 'Sim' : 'Não'), tristate: true, value: checkValues[id], onChanged: (v) => setState(() => checkValues[id] = v));
+      return DropdownButtonFormField<String>(initialValue: checkValues[id] == null ? '' : checkValues[id]! ? 'Sim' : 'Não', decoration: InputDecoration(labelText: label), items: ['', 'Sim', 'Não'].map((v) => DropdownMenuItem(value: v, child: Text(v.isEmpty ? 'Não informado' : v))).toList(), onChanged: (v) => setState(() => checkValues[id] = v == null || v.isEmpty ? null : v == 'Sim'));
     }
     if (type == 'Horário') {
       return Padding(padding: const EdgeInsets.only(bottom: 12), child: TextField(controller: controller, readOnly: true, decoration: InputDecoration(labelText: '$label (HH:MM)', suffixIcon: IconButton(icon: const Icon(Icons.clear), onPressed: () => setState(controller.clear))), onTap: () async {
@@ -1297,13 +1337,14 @@ class _CategoryManagerState extends State<CategoryManager> {
     String type = 'Texto';
     int rows = 5, cols = 3;
     bool header = false;
+    bool multiple = false;
     final result = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(
       title: const Text('Novo campo'),
       content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
         TextField(controller: name, decoration: const InputDecoration(labelText: 'Nome do campo (ex.: Local)')),
         const SizedBox(height: 12),
         DropdownButtonFormField<String>(initialValue: type, decoration: const InputDecoration(labelText: 'Tipo'),
-          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro', 'Avaliação', 'Tabela', 'Seleção múltipla', 'Link', 'Caixa de seleção', 'Texto longo', 'Horário', 'Cor'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro', 'Avaliação', 'Tabela', 'Link', 'Texto longo', 'Horário', 'Cor'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
           onChanged: (v) => update(() => type = v ?? 'Texto')),
         if (type == 'Tabela') ...[
           const SizedBox(height: 12),
@@ -1312,6 +1353,7 @@ class _CategoryManagerState extends State<CategoryManager> {
           DropdownButtonFormField<int>(initialValue: cols, decoration: const InputDecoration(labelText: 'Colunas iniciais'), items: List.generate(20, (i) => DropdownMenuItem(value: i + 1, child: Text('${i + 1}'))), onChanged: (v) => update(() => cols = v ?? 3)),
           SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Primeira linha como cabeçalho'), value: header, onChanged: (v) => update(() => header = v)),
         ],
+        if (type == 'Seleção') SwitchListTile(title: const Text('Permitir várias escolhas'), value: multiple, onChanged: (v) => update(() => multiple = v)),
         if (['Seleção', 'Seleção múltipla'].contains(type)) ...[const SizedBox(height: 12), TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)'))],
       ])),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
@@ -1319,7 +1361,7 @@ class _CategoryManagerState extends State<CategoryManager> {
           final label = name.text.trim();
           final opts = options.text.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList();
           if (label.isEmpty || (['Seleção', 'Seleção múltipla'].contains(type) && opts.isEmpty)) return;
-          Navigator.pop(ctx, {'id': 'field_${newId()}', 'nome': label, 'tipo': type, 'opcoes': opts, if (type == 'Tabela') ...{'linhas': rows, 'colunas': cols, 'cabecalho': header}});
+          Navigator.pop(ctx, {'id': 'field_${newId()}', 'nome': label, 'tipo': type == 'Seleção' && multiple ? 'Seleção múltipla' : type, 'opcoes': opts, if (type == 'Tabela') ...{'linhas': rows, 'colunas': cols, 'cabecalho': header}});
         }, child: const Text('Adicionar'))],
     )));
     name.dispose(); options.dispose();
