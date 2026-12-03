@@ -53,6 +53,22 @@ Map<String, String> standardFields(String category) => {
 bool fieldVisible(Map<String, dynamic> category, String key) =>
     !(category['camposOcultos'] is List && (category['camposOcultos'] as List).contains(key));
 
+Map<String, String> orderedFieldLabels(Map<String, dynamic> category) {
+  final id = '${category['id']}';
+  final standard = standardFields(id);
+  final labels = <String, String>{
+    if (id == 'Sites') 'site': 'Endereço do site' else 'nome': 'Nome',
+    for (final e in standard.entries)
+      if (!['colecao', 'observacoes'].contains(e.key)) e.key: e.value,
+    for (final f in category['campos'] as List) 'custom:${f['id']}': '${f['nome']}',
+    for (final e in standard.entries)
+      if (['colecao', 'observacoes'].contains(e.key)) e.key: e.value,
+  };
+  final saved = category['ordemCampos'];
+  final order = <String>{if (saved is List) ...saved.whereType<String>(), ...labels.keys};
+  return {for (final key in order) if (labels.containsKey(key)) key: labels[key]!};
+}
+
 int ratingValue(dynamic value) {
   final n = int.tryParse('$value') ?? 0;
   return n >= 1 && n <= 5 ? n : 0;
@@ -992,25 +1008,34 @@ class _EditorState extends State<Editor> {
       if (widget.category == 'Séries') 'temporadas': seasons};
     Navigator.pop(context, record);
   }
-  @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.definition['nome']}' : 'Editar: $recordTitle')),
-    body: ListView(padding: const EdgeInsets.all(16), children: [
-      if (widget.category != 'Sites') input('nome', 'Nome'),
-      if ((widget.category == 'Filmes' || widget.category == 'Livros') && showField('ano')) input('ano', 'Ano', keyboard: TextInputType.number),
-      if (widget.category == 'Livros' && showField('autor')) input('autor', 'Autor'),
-      if (isBuiltin && widget.category != 'Sites' && showField('formato')) dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v),
-      if (widget.category == 'Jogos') ...[if (showField('preco')) moneyInput('preco', 'Preço pago', fields['preco']!),
-        if (showField('situacao')) dropdown('Situação', situacao, ['Baixar', 'Não baixar', 'Terminei', 'Abandonei'], (v) => situacao = v)],
-      if (isBuiltin && widget.category != 'Sites' && showField('avaliacao')) ratingInput('Avaliação', ratingValue(avaliacao), (v) => setState(() => avaliacao = v == 0 ? '' : '$v')),
-      if (widget.category == 'Sites') ...[input('site', 'Endereço do site'), if (showField('descricao')) input('descricao', 'Sobre o que é o site')],
-      if (widget.category == 'Séries' && showField('temporadas')) ...[
+  Widget orderedInput(String key) {
+    if (key.startsWith('custom:')) {
+      return customInput(customFields.firstWhere((f) => 'custom:${f['id']}' == key));
+    }
+    if (!showField(key) && key != 'nome' && key != 'site') return const SizedBox.shrink();
+    switch (key) {
+      case 'nome': return input('nome', 'Nome');
+      case 'site': return input('site', 'Endereço do site');
+      case 'ano': return input('ano', 'Ano', keyboard: TextInputType.number);
+      case 'autor': return input('autor', 'Autor');
+      case 'formato': return dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v);
+      case 'preco': return moneyInput('preco', 'Preço pago', fields['preco']!);
+      case 'situacao': return dropdown('Situação', situacao, ['Baixar', 'Não baixar', 'Terminei', 'Abandonei'], (v) => situacao = v);
+      case 'avaliacao': return ratingInput('Avaliação', ratingValue(avaliacao), (v) => setState(() => avaliacao = v == 0 ? '' : '$v'));
+      case 'descricao': return input('descricao', 'Sobre o que é o site');
+      case 'colecao': return input('colecao', 'Coleção');
+      case 'observacoes': return input('observacoes', 'Observações');
+      case 'temporadas': return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+
         const Text('Temporadas', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         for (var i = 0; i < seasons.length; i++) ListTile(title: Text('Temporada ${seasons[i]['numero']?.isEmpty == true ? '?' : seasons[i]['numero']} ${seasons[i]['nome'] ?? ''}'),
           subtitle: Text('Ano: ${seasons[i]['ano']?.isEmpty == true ? 'não informado' : seasons[i]['ano']}'),
           onTap: () => addSeason(i), trailing: IconButton(icon: const Icon(Icons.delete_outline), onPressed: () => setState(() => seasons.removeAt(i)))),
         OutlinedButton.icon(onPressed: () => addSeason(), icon: const Icon(Icons.add), label: const Text('Adicionar temporada')),
         const SizedBox(height: 12)
-      ],
-      if (isBuiltin && widget.category != 'Sites' && showField('capaBase64')) ...[
+      ]);
+      case 'capaBase64': return Column(children: [
+
         const SizedBox(height: 12),
         Row(children: [CoverImage(base64Value: capaBase64, size: 88), const SizedBox(width: 16),
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1018,11 +1043,13 @@ class _EditorState extends State<Editor> {
             if (capaBase64.isNotEmpty) TextButton(onPressed: () => setState(() => capaBase64 = ''), child: const Text('Remover capa')),
             const Text('PNG, JPG ou WebP (até 20 MB). Imagem otimizada e incluída no backup JSON.', style: TextStyle(fontSize: 12, color: silver)),
           ]))]), const SizedBox(height: 12),
-      ],
-      if (customFields.isNotEmpty) ...[const SizedBox(height: 12), const Text('Campos personalizados', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)), const SizedBox(height: 12)],
-      for (final field in customFields) customInput(field),
-      if (isBuiltin && widget.category != 'Sites' && showField('colecao')) input('colecao', 'Coleção'),
-      if (isBuiltin && showField('observacoes')) input('observacoes', 'Observações'),
+      ]);
+      default: return const SizedBox.shrink();
+    }
+  }
+  @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.definition['nome']}' : 'Editar: $recordTitle')),
+    body: ListView(padding: const EdgeInsets.all(16), children: [
+      for (final key in orderedFieldLabels(widget.definition).keys) KeyedSubtree(key: ValueKey(key), child: orderedInput(key)),
       const SizedBox(height: 12), FilledButton.icon(onPressed: save, icon: const Icon(Icons.save_outlined), label: const Text('Salvar registro')),
       const SizedBox(height: 20), const Text('Todos os campos são opcionais, mas pelo menos um precisa ter dados.', textAlign: TextAlign.center, style: TextStyle(color: silver))
     ]));
@@ -1120,6 +1147,40 @@ class _CategoryManagerState extends State<CategoryManager> {
   Future<void> commit() async {
     await widget.onSave(defs, records);
     if (mounted) setState(() {});
+  }
+  Future<List<String>?> chooseOrder(String title, Map<String, String> labels) async {
+    final order = labels.keys.toList();
+    return Navigator.push<List<String>>(context, MaterialPageRoute(builder: (ctx) => StatefulBuilder(builder: (ctx, update) => Scaffold(
+      appBar: AppBar(title: Text(title)),
+      body: Column(children: [
+        const Padding(padding: EdgeInsets.all(16), child: Text('Arraste os campos ou use as setas para alterar a ordem.')),
+        Expanded(child: ReorderableListView.builder(
+          buildDefaultDragHandles: false,
+          itemCount: order.length,
+          onReorder: (from, to) => update(() { if (to > from) { to--; } order.insert(to, order.removeAt(from)); }),
+          itemBuilder: (ctx, i) => ListTile(key: ValueKey(order[i]), title: Text(labels[order[i]]!),
+            leading: ReorderableDragStartListener(index: i, child: const Icon(Icons.drag_handle)),
+            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+              IconButton(tooltip: 'Mover para cima', onPressed: i == 0 ? null : () => update(() { order.insert(i - 1, order.removeAt(i)); }), icon: const Icon(Icons.arrow_upward)),
+              IconButton(tooltip: 'Mover para baixo', onPressed: i == order.length - 1 ? null : () => update(() { order.insert(i + 1, order.removeAt(i)); }), icon: const Icon(Icons.arrow_downward)),
+            ])),
+        )),
+        SafeArea(top: false, child: Padding(padding: const EdgeInsets.all(12), child: FilledButton.icon(onPressed: () => Navigator.pop(ctx, order), icon: const Icon(Icons.save_outlined), label: const Text('Salvar ordem')))),
+      ]),
+    ))));
+  }
+  Future<void> reorderCategories() async {
+    final order = await chooseOrder('Reordenar categorias', {for (final c in defs) '${c['id']}': '${c['nome']}'});
+    if (order == null || !mounted) return;
+    final byId = {for (final c in defs) '${c['id']}': c};
+    defs = [for (final id in order) byId[id]!];
+    await commit();
+  }
+  Future<void> reorderFields(Map<String, dynamic> category) async {
+    final order = await chooseOrder('Reordenar campos', orderedFieldLabels(category));
+    if (order == null || !mounted) return;
+    category['ordemCampos'] = order;
+    await commit();
   }
   Future<void> changeCategoryCover(Map<String, dynamic> category) async {
     try {
@@ -1248,19 +1309,28 @@ class _CategoryManagerState extends State<CategoryManager> {
         FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir campo'))]));
     if (ok != true) return;
     (category['campos'] as List).removeWhere((e) => (e as Map)['id'] == field['id']);
+    if (category['ordemCampos'] is List) { (category['ordemCampos'] as List).remove('custom:${field['id']}'); }
     for (final item in records.where((e) => e['categoria'] == category['id'])) {
       if (item['personalizados'] is Map) (item['personalizados'] as Map).remove(field['id']);
     }
     await commit();
   }
+  Widget customFieldTile(Map<String, dynamic> category, Map<String, dynamic> field) => ListTile(
+    title: Text('${field['nome']}'), subtitle: Text('${field['tipo']}'),
+    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+      IconButton(tooltip: 'Editar campo', icon: const Icon(Icons.edit_outlined), onPressed: () => editField(category, field)),
+      IconButton(tooltip: 'Excluir campo', icon: const Icon(Icons.delete_outline), onPressed: () => deleteField(category, field)),
+    ]),
+  );
   @override Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Gerenciar categorias')),
     floatingActionButton: FloatingActionButton.extended(backgroundColor: red, foregroundColor: Colors.white,
       onPressed: addCategory, icon: const Icon(Icons.add), label: const Text('Nova categoria')),
     body: ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 110), children: [
       const Text('Personalize as categorias e os campos. Os campos padrão podem ser removidos do formulário e restaurados sem perder os dados.', style: TextStyle(color: silver)),
+      OutlinedButton.icon(onPressed: defs.length < 2 ? null : reorderCategories, icon: const Icon(Icons.swap_vert), label: const Text('Reordenar categorias')),
       const SizedBox(height: 14),
-      for (final category in defs) Card(child: ExpansionTile(
+      for (final category in defs) Card(key: ValueKey(category['id']), child: ExpansionTile(
         leading: SizedBox(width: 48, height: 40, child: CategoryCover(category: category)),
         title: Text(category['nome'].toString()),
         subtitle: Text('${category['padrao'] == true ? 'Padrão' : 'Personalizada'} · ${records.where((e) => e['categoria'] == category['id']).length} registros${category['oculta'] == true ? ' · Oculta' : ''}'),
@@ -1282,20 +1352,19 @@ class _CategoryManagerState extends State<CategoryManager> {
                 TextButton.icon(onPressed: () => removeCategoryCover(category), icon: const Icon(Icons.delete_outline), label: const Text('Remover capa')),
             ]),
           ])),
-          for (final entry in standardFields(category['id'].toString()).entries) ListTile(
+          TextButton.icon(onPressed: () => reorderFields(category), icon: const Icon(Icons.swap_vert), label: const Text('Reordenar campos')),
+          for (final entry in orderedFieldLabels(category).entries)
+            if (entry.key.startsWith('custom:'))
+              customFieldTile(category, (category['campos'] as List).firstWhere((f) => 'custom:${f['id']}' == entry.key) as Map<String, dynamic>)
+            else if (entry.key == 'nome' || entry.key == 'site')
+              ListTile(title: Text(entry.value), subtitle: const Text('Campo principal'))
+            else ListTile(
             title: Text(entry.value),
             subtitle: Text(fieldVisible(category, entry.key) ? 'Campo padrão' : 'Campo padrão · Removido do formulário'),
             trailing: IconButton(
               tooltip: fieldVisible(category, entry.key) ? 'Remover campo do formulário' : 'Restaurar campo',
               icon: Icon(fieldVisible(category, entry.key) ? Icons.delete_outline : Icons.restore),
               onPressed: () => toggleStandardField(category, entry.key)),
-          ),
-          for (final f in (category['campos'] as List)) ListTile(
-            title: Text((f as Map)['nome'].toString()), subtitle: Text(f['tipo'].toString()),
-            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-              IconButton(tooltip: 'Editar campo', icon: const Icon(Icons.edit_outlined), onPressed: () => editField(category, f as Map<String, dynamic>)),
-              IconButton(tooltip: 'Excluir campo', icon: const Icon(Icons.delete_outline), onPressed: () => deleteField(category, f as Map<String, dynamic>)),
-            ]),
           ),
           TextButton.icon(onPressed: () => addField(category), icon: const Icon(Icons.add, color: red), label: const Text('Adicionar campo')),
           const SizedBox(height: 8),
