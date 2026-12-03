@@ -338,6 +338,120 @@ class _HomeState extends State<Home> {
   bool saving = false;
   String search = '';
   String? selectedCategory;
+  bool favoritesOnly = false;
+  final Map<String, String> sortBy = {};
+  final Map<String, bool> descending = {};
+  final Map<String, Map<String, String>> filters = {};
+  String get scope => selectedCategory ?? '';
+  Map<String, String> fieldOptions(String category, {bool numeric = false}) {
+    final def = categoryDefs.firstWhere((c) => c['id'] == category);
+    return {
+      if (!numeric) 'nome': 'Nome',
+      if (!numeric && category == 'Sites') 'site': 'Endereço',
+      for (final e in standardFields(category).entries)
+        if (fieldVisible(def, e.key) && e.key != 'capaBase64' && (!numeric || ['ano', 'preco', 'avaliacao'].contains(e.key))) e.key: e.value,
+      for (final f in def['campos'] as List)
+        if (f['tipo'] != 'Imagem' && (!numeric || ['Número', 'Dinheiro', 'Avaliação'].contains(f['tipo']))) 'custom:${f['id']}': '${f['nome']}',
+    };
+  }
+  dynamic fieldValue(Map<String, dynamic> item, String key) => key.startsWith('custom:')
+      ? (item['personalizados'] is Map ? (item['personalizados'] as Map)[key.substring(7)] : null) : item[key];
+  String filterText(dynamic value) {
+    if (value is Map) return filterText(value['tipo'] == 'tabela' ? value['dados'] : value.values.toList());
+    if (value is List) return value.map(filterText).join(' ');
+    return '${value ?? ''}';
+  }
+  num? numericValue(dynamic value) {
+    final raw = '${value ?? ''}'.trim().split(' ').last.replaceAll(',', '.');
+    return num.tryParse(raw);
+  }
+  List<Map<String, dynamic>> get displayedRecords {
+    final activeFilters = filters[scope] ?? {};
+    final result = items.where((item) =>
+      (selectedCategory == null ? categoryDefs.any((c) => c['id'] == item['categoria'] && c['oculta'] != true) : item['categoria'] == selectedCategory) &&
+      (!favoritesOnly || item['favorito'] == true) && matchesRecord(item) &&
+      activeFilters.entries.every((e) => filterText(fieldValue(item, e.key)).toLowerCase().contains(e.value.toLowerCase()))).toList();
+    final order = sortBy[scope] ?? 'original';
+    if (order != 'original') {
+      result.sort((a, b) {
+        int comparison;
+        if (order == 'title') { comparison = _title(a).toLowerCase().compareTo(_title(b).toLowerCase()); }
+        else if (order == 'created') {
+          comparison = creationDate(a).compareTo(creationDate(b));
+        } else {
+          final av = numericValue(fieldValue(a, order));
+          final bv = numericValue(fieldValue(b, order));
+          if (av == null || bv == null) return av == bv ? 0 : av == null ? 1 : -1;
+          comparison = av.compareTo(bv);
+        }
+        return descending[scope] == true ? -comparison : comparison;
+      });
+    }
+    return result;
+  }
+  DateTime creationDate(Map<String, dynamic> item) {
+    final saved = DateTime.tryParse('${item['criadoEm'] ?? ''}');
+    final micros = int.tryParse('${item['id']}');
+    return saved ?? (micros != null && micros > 0 && micros < 8640000000000000000 ? DateTime.fromMicrosecondsSinceEpoch(micros) : DateTime.fromMillisecondsSinceEpoch(0));
+  }
+  Future<void> toggleFavorite(Map<String, dynamic> item) async {
+    await _persist(items.map((e) => e['id'] == item['id'] ? {...e, 'favorito': e['favorito'] != true} : e).toList());
+  }
+  Future<void> duplicateRecord(Map<String, dynamic> item) async {
+    final copy = Map<String, dynamic>.from(jsonDecode(jsonEncode(item)) as Map);
+    copy['id'] = newId();
+    copy['criadoEm'] = DateTime.now().toUtc().toIso8601String();
+    copy['favorito'] = false;
+    await _persist([...items, copy]);
+  }
+  Future<void> configureFilters() async {
+    final category = selectedCategory;
+    if (category == null) return;
+    final options = fieldOptions(category);
+    final controllers = {for (final key in options.keys) key: TextEditingController(text: filters[category]?[key] ?? '')};
+    final result = await showDialog<Map<String, String>>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Filtros avançados'),
+      content: SizedBox(width: 450, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        const Text('Preencha os campos desejados. Todos os filtros serão combinados.'),
+        for (final e in options.entries) Padding(padding: const EdgeInsets.only(top: 10), child: TextField(controller: controllers[e.key], decoration: InputDecoration(labelText: e.value, hintText: 'Contém...'))),
+      ]))),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+        TextButton(onPressed: () => Navigator.pop(ctx, <String, String>{}), child: const Text('Limpar')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, {for (final e in controllers.entries) if (e.value.text.trim().isNotEmpty) e.key: e.value.text.trim()}), child: const Text('Aplicar'))]));
+    for (final c in controllers.values) { c.dispose(); }
+    if (result != null && mounted) setState(() => filters[category] = result);
+  }
+  Widget recordControls() {
+    final options = <String, String>{'original': 'Ordem original', 'title': 'Nome', 'created': 'Data de criação', 'avaliacao': 'Avaliação', if (selectedCategory != null) ...fieldOptions(selectedCategory!, numeric: true)};
+    return Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+      FilterChip(label: const Text('Favoritos'), avatar: Icon(favoritesOnly ? Icons.favorite : Icons.favorite_border, color: red), selected: favoritesOnly, onSelected: (v) => setState(() => favoritesOnly = v)),
+      if (selectedCategory != null || favoritesOnly || search.trim().isNotEmpty) ...[
+        DropdownButton<String>(value: options.containsKey(sortBy[scope]) ? sortBy[scope] : 'original', items: options.entries.map((e) => DropdownMenuItem(value: e.key, child: Text(e.value))).toList(), onChanged: (v) => setState(() => sortBy[scope] = v ?? 'original')),
+        IconButton(tooltip: 'Inverter ordem', onPressed: () => setState(() => descending[scope] = !(descending[scope] ?? false)), icon: Icon(descending[scope] == true ? Icons.arrow_downward : Icons.arrow_upward)),
+        if (selectedCategory != null) OutlinedButton.icon(onPressed: configureFilters, icon: const Icon(Icons.filter_list), label: Text('Filtros (${filters[scope]?.length ?? 0})')),
+      ],
+    ]);
+  }
+  Widget recordCard(Map<String, dynamic> item) {
+    final category = '${item['categoria']}';
+    final def = categoryDefs.firstWhere((c) => c['id'] == category);
+    final site = category == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty;
+    return Card(child: ListTile(
+      leading: CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
+      title: Text(_title(item)), subtitle: _recordSubtitle(item, global: selectedCategory == null),
+      onTap: saving ? null : () { if (site) { _openSite('${item['site']}'); } else { _edit(category, item); } },
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        IconButton(tooltip: item['favorito'] == true ? 'Remover dos favoritos' : 'Adicionar aos favoritos', icon: Icon(item['favorito'] == true ? Icons.favorite : Icons.favorite_border, color: red), onPressed: saving ? null : () => toggleFavorite(item)),
+        PopupMenuButton<String>(enabled: !saving, onSelected: (choice) {
+          if (choice == 'edit') _edit(category, item);
+          if (choice == 'duplicate') duplicateRecord(item);
+          if (choice == 'delete') _delete(item);
+          if (choice == 'open') _openSite('${item['site']}');
+        }, itemBuilder: (_) => [const PopupMenuItem(value: 'edit', child: Text('Editar')), const PopupMenuItem(value: 'duplicate', child: Text('Duplicar registro')), if (site) const PopupMenuItem(value: 'open', child: Text('Abrir no navegador')), const PopupMenuItem(value: 'delete', child: Text('Excluir'))]),
+      ]),
+    ));
+  }
+
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
     try { final result = await Store.load(); if (mounted) setState(() {items = List<Map<String, dynamic>>.from(result['items']); categoryDefs = List<Map<String, dynamic>>.from(result['categorias']); loading = false;}); }
@@ -355,10 +469,10 @@ class _HomeState extends State<Home> {
     final updated = await Navigator.push<Map<String, dynamic>>(context, MaterialPageRoute(builder: (_) => Editor(category: category, existing: existing, definition: categoryDefs.firstWhere((e) => e['id'] == category))));
     if (updated == null) return;
     final next = [...items];
-    if (existing == null) {next.add(updated);} else {
+    if (existing == null) {next.add({...updated, 'criadoEm': DateTime.now().toUtc().toIso8601String(), 'favorito': false});} else {
       final index = next.indexWhere((e) => e['id'] == existing['id']);
       if (index < 0) return;
-      next[index] = updated;
+      next[index] = {...updated, 'favorito': existing['favorito'] == true, 'criadoEm': creationDate(existing).toUtc().toIso8601String()};
     }
     await _persist(next);
   }
@@ -401,7 +515,7 @@ class _HomeState extends State<Home> {
         content: const Text('Isso substituirá todos os registros atuais. Exporte um backup antes, se necessário.'),
         actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Substituir'))]));
-      if (ok == true) {await _persist(imported, importedCats); setState(() {selectedCategory = null; search = '';}); _message('Coleção importada.');}
+      if (ok == true) {await _persist(imported, importedCats); setState(() {selectedCategory = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();}); _message('Coleção importada.');}
     } catch (e) { _message('Falha ao importar: $e'); }
   }
   Future<void> _reset() async {
@@ -432,6 +546,7 @@ class _HomeState extends State<Home> {
         categoryDefs = categories.map(defaultCategory).toList();
         selectedCategory = null;
         search = '';
+        favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();
       });
       _message('Estado inicial restaurado.');
     } catch (e) {
@@ -490,8 +605,10 @@ class _HomeState extends State<Home> {
         ],
         TextField(key: ValueKey(selectedCategory), onChanged: (v) => setState(() => search = v.toLowerCase()),
           decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: selectedCategory == null ? 'Pesquisar em todos os registros...' : 'Pesquisar registros...')),
+        const SizedBox(height: 8),
+        recordControls(),
         const SizedBox(height: 18),
-        if (selectedCategory == null && search.trim().isEmpty) ...[
+        if (selectedCategory == null && search.trim().isEmpty && !favoritesOnly) ...[
           if (visibleCategories.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 64), child: Center(child: Text('Nenhuma categoria com registros visíveis.\nToque em Novo registro ou gerencie suas categorias.', textAlign: TextAlign.center))),
           LayoutBuilder(
             builder: (context, constraints) => GridView.count(
@@ -531,51 +648,9 @@ class _HomeState extends State<Home> {
               ],
             ),
           ),
-        ] else if (selectedCategory == null) ...[
-          // Pesquisa global: procura registros em todas as categorias.
-          // Evita pesquisar a capa em base64, que não é texto do registro.
-          for (final item in items.where((e) => categoryDefs.any((c) => c['id'] == e['categoria'] && c['oculta'] != true) && matchesRecord(e)))
-            Card(child: ListTile(
-              leading: CoverImage(base64Value: fieldVisible(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
-              title: Text(_title(item)),
-              subtitle: _recordSubtitle(item, global: true),
-              onTap: () {
-                final category = '${item['categoria']}';
-                if (category == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty) {
-                  _openSite('${item['site']}');
-                } else {
-                  _edit(category, item);
-                }
-              },
-              trailing: PopupMenuButton<String>(
-                onSelected: (choice) {
-                  if (choice == 'edit') _edit('${item['categoria']}', item);
-                  if (choice == 'delete') _delete(item);
-                  if (choice == 'open') _openSite('${item['site'] ?? ''}');
-                },
-                itemBuilder: (_) => [
-                  const PopupMenuItem(value: 'edit', child: Text('Editar')),
-                  if (item['categoria'] == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty)
-                    const PopupMenuItem(value: 'open', child: Text('Abrir no navegador')),
-                  const PopupMenuItem(value: 'delete', child: Text('Excluir')),
-                ],
-              ),
-            )),
-          if (!items.any((e) => categoryDefs.any((c) => c['id'] == e['categoria'] && c['oculta'] != true) && matchesRecord(e)))
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 48),
-              child: Center(child: Text('Nenhum registro encontrado.')),
-            ),
         ] else ...[
-          for (final item in items.where((e) => e['categoria'] == selectedCategory && matchesRecord(e)))
-            Card(child: ListTile(
-              leading: CoverImage(base64Value: fieldVisible(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
-              title: Text(_title(item)), subtitle: _recordSubtitle(item),
-              onTap: () => selectedCategory == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty ? _openSite('${item['site']}') : _edit(selectedCategory!, item),
-              trailing: PopupMenuButton<String>(onSelected: (choice) {if (choice == 'edit') _edit(selectedCategory!, item); if (choice == 'delete') _delete(item); if (choice == 'open') _openSite('${item['site'] ?? ''}');},
-                itemBuilder: (_) => [const PopupMenuItem(value: 'edit', child: Text('Editar')),
-                  if (selectedCategory == 'Sites' && '${item['site'] ?? ''}'.isNotEmpty) const PopupMenuItem(value: 'open', child: Text('Abrir no navegador')),
-                  const PopupMenuItem(value: 'delete', child: Text('Excluir'))]))),
+          for (final item in displayedRecords) recordCard(item),
+          if (displayedRecords.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 48), child: Center(child: Text('Nenhum registro encontrado.'))),
         ]
       ]));
   }
@@ -594,7 +669,7 @@ class _HomeState extends State<Home> {
       return v != null && v.toString().toLowerCase().contains(query);
     }
     return item.entries.any((e) {
-      if (e.key == 'capaBase64') return false;
+      if (['capaBase64', 'id', 'criadoEm', 'favorito'].contains(e.key)) return false;
       if (e.key == 'personalizados' && e.value is Map) return (e.value as Map).entries.any((c) => !images.contains(c.key) && matches(c.value));
       return matches(e.value);
     });
