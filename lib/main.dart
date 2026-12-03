@@ -375,7 +375,7 @@ class _HomeState extends State<Home> {
   String filterText(dynamic value) {
     if (value is Map) return filterText(value['tipo'] == 'tabela' ? value['dados'] : value.values.toList());
     if (value is List) return value.map(filterText).join(' ');
-    return '${value ?? ''}';
+    return value is bool ? (value ? 'Sim' : 'Não') : '${value ?? ''}';
   }
   num? numericValue(dynamic value) {
     final raw = '${value ?? ''}'.trim().split(' ').last.replaceAll(',', '.');
@@ -682,7 +682,7 @@ class _HomeState extends State<Home> {
         return v.values.any(matches);
       }
       if (v is List) return v.any(matches);
-      return v != null && v.toString().toLowerCase().contains(query);
+      return v != null && (v is bool ? (v ? 'sim' : 'não') : v.toString().toLowerCase()).contains(query);
     }
     return item.entries.any((e) {
       if (['capaBase64', 'id', 'criadoEm', 'favorito'].contains(e.key)) return false;
@@ -696,7 +696,10 @@ class _HomeState extends State<Home> {
     final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria'], orElse: () => <String, dynamic>{});
     final imageIds = (def['campos'] as List? ?? []).where((f) => f is Map && (f['tipo'] == 'Imagem' || f['tipo'] == 'Avaliação' || f['tipo'] == 'Tabela')).map((f) => f['id']).toSet();
     for (final entry in values.entries) {
-      if (!imageIds.contains(entry.key)) yield entry.value.toString();
+      if (!imageIds.contains(entry.key) && entry.value != null) {
+        final value = entry.value;
+        yield value is List ? value.join(', ') : value is bool ? (value ? 'Sim' : 'Não') : value.toString();
+      }
     }
   }
   String _title(Map<String, dynamic> item) {
@@ -850,6 +853,8 @@ class _EditorState extends State<Editor> {
   String capaBase64 = '';
   final Map<String, TextEditingController> customControllers = {};
   final Map<String, String> customSelections = {};
+  final Map<String, List<String>> multipleValues = {};
+  final Map<String, bool?> checkValues = {};
   final Map<String, Map<String, dynamic>> customTables = {};
   final Map<String, String> currencies = {};
   static const currencyOptions = ['R\$', 'US\$', '€', '£', '¥', 'CHF', 'ARS'];
@@ -922,6 +927,8 @@ class _EditorState extends State<Editor> {
       final id = f['id'].toString();
       customControllers[id] = TextEditingController(text: '${oldCustom[id] ?? ''}');
       customSelections[id] = '${oldCustom[id] ?? ''}';
+      if (f['tipo'] == 'Seleção múltipla') { multipleValues[id] = oldCustom[id] is List ? (oldCustom[id] as List).map((e) => '$e').toList() : <String>[]; }
+      if (f['tipo'] == 'Caixa de seleção') { checkValues[id] = oldCustom[id] is bool ? oldCustom[id] as bool : null; }
       if (f['tipo'] == 'Tabela') { customTables[id] = tableData(f, oldCustom[id]); }
       if (f['tipo'] == 'Dinheiro') { loadMoney(id, customControllers[id]!); }
     }
@@ -955,6 +962,43 @@ class _EditorState extends State<Editor> {
     final id = field['id'].toString();
     final type = field['tipo'].toString();
     final label = field['nome'].toString();
+    final controller = customControllers[id]!;
+    if (type == 'Seleção múltipla') {
+      final selected = multipleValues[id]!;
+      final options = <String>{...(field['opcoes'] as List? ?? []).map((e) => '$e'), ...selected};
+      return Padding(padding: const EdgeInsets.only(bottom: 12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(label), Wrap(spacing: 8, children: [for (final option in options) FilterChip(label: Text(option), selected: selected.contains(option), onSelected: (v) => setState(() { if (v) { selected.add(option); } else { selected.remove(option); } }))]),
+      ]));
+    }
+    if (type == 'Caixa de seleção') {
+      return CheckboxListTile(contentPadding: EdgeInsets.zero, title: Text(label), subtitle: Text(checkValues[id] == null ? 'Não informado' : checkValues[id]! ? 'Sim' : 'Não'), tristate: true, value: checkValues[id], onChanged: (v) => setState(() => checkValues[id] = v));
+    }
+    if (type == 'Horário') {
+      return Padding(padding: const EdgeInsets.only(bottom: 12), child: TextField(controller: controller, readOnly: true, decoration: InputDecoration(labelText: '$label (HH:MM)', suffixIcon: IconButton(icon: const Icon(Icons.clear), onPressed: () => setState(controller.clear))), onTap: () async {
+        final parts = controller.text.split(':');
+        final h = parts.length == 2 ? int.tryParse(parts[0]) : null;
+        final m = parts.length == 2 ? int.tryParse(parts[1]) : null;
+        final picked = await showTimePicker(context: context, initialTime: h != null && m != null && h >= 0 && h < 24 && m >= 0 && m < 60 ? TimeOfDay(hour: h, minute: m) : TimeOfDay.now(), builder: (ctx, child) => MediaQuery(data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: true), child: child!));
+        if (picked != null && mounted) setState(() => controller.text = '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}');
+      }));
+    }
+    if (type == 'Cor') {
+      final hex = controller.text;
+      final parsed = int.tryParse(hex.replaceFirst('#', ''), radix: 16);
+      return Padding(padding: const EdgeInsets.only(bottom: 12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(label), Wrap(spacing: 6, runSpacing: 6, children: [for (final color in [Colors.red, Colors.orange, Colors.yellow, Colors.green, Colors.teal, Colors.blue, Colors.indigo, Colors.purple, Colors.pink, Colors.brown, Colors.grey, Colors.black, Colors.white]) InkWell(onTap: () => setState(() => controller.text = '#${(color.toARGB32() & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase()}'), child: Container(width: 34, height: 34, decoration: BoxDecoration(color: color, border: Border.all(color: silver), borderRadius: BorderRadius.circular(6))))]),
+        TextField(controller: controller, maxLength: 7, onChanged: (_) => setState(() {}), decoration: InputDecoration(hintText: '#RRGGBB', prefixIcon: Icon(Icons.circle, color: parsed == null ? silver : Color(0xFF000000 | (parsed & 0xFFFFFF))), suffixIcon: IconButton(icon: const Icon(Icons.clear), onPressed: () => setState(controller.clear)))),
+      ]));
+    }
+    if (type == 'Link') {
+      return Padding(padding: const EdgeInsets.only(bottom: 12), child: TextField(controller: controller, keyboardType: TextInputType.url, decoration: InputDecoration(labelText: label, suffixIcon: IconButton(icon: const Icon(Icons.open_in_new), tooltip: 'Abrir link', onPressed: () async {
+        final raw = controller.text.trim();
+        final uri = Uri.tryParse(raw.contains('://') ? raw : 'https://$raw');
+        bool opened = false;
+        if (uri != null && ['http', 'https'].contains(uri.scheme) && uri.host.isNotEmpty) { try { opened = await launchUrl(uri, mode: LaunchMode.externalApplication); } catch (_) {} }
+        if (!opened && mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Não foi possível abrir o link.')));
+      }))));
+    }
     if (type == 'Tabela') {
       final value = customTables[id]!;
       return Card(child: ListTile(title: Text(label), subtitle: Text('${value['linhas']} linhas × ${value['colunas']} colunas'), trailing: const Icon(Icons.table_chart_outlined), onTap: () async {
@@ -987,15 +1031,24 @@ class _EditorState extends State<Editor> {
     }
     return Padding(padding: const EdgeInsets.only(bottom: 12), child: TextField(
       controller: customControllers[id],
-      keyboardType: type == 'Número' || type == 'Data' ? TextInputType.number : TextInputType.text,
+      minLines: type == 'Texto longo' ? 4 : 1,
+      maxLines: type == 'Texto longo' ? 12 : 1,
+      keyboardType: type == 'Texto longo' ? TextInputType.multiline : type == 'Número' || type == 'Data' ? TextInputType.number : TextInputType.text,
       inputFormatters: type == 'Número' ? [FilteringTextInputFormatter.digitsOnly] : type == 'Data' ? [CollectionDateFormatter()] : null,
       decoration: InputDecoration(labelText: '$label${type == 'Data' ? ' (DD/MM/AAAA)' : ''}'),
     ));
   }
   void save() {
+    for (final f in customFields.where((f) => f['tipo'] == 'Cor')) {
+      final value = customControllers['${f['id']}']!.text.trim();
+      if (value.isNotEmpty && !RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(value)) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Informe a cor no formato #RRGGBB.')));
+        return;
+      }
+    }
     final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.key == 'preco' && widget.category == 'Jogos' ? moneyValue('preco', e.value) : e.value.text.trim()};
-    final personalized = <String, dynamic>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Tabela' ? customTables[f['id'].toString()] : f['tipo'] == 'Avaliação' ? ratingValue(customSelections[f['id'].toString()]) : f['tipo'] == 'Dinheiro' ? moneyValue(f['id'].toString(), customControllers[f['id'].toString()]!) : f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
-    final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v is Map ? tableFilled(v) : v is int ? v > 0 : v != null && v.toString().isNotEmpty);
+    final personalized = <String, dynamic>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Seleção múltipla' ? multipleValues[f['id'].toString()] : f['tipo'] == 'Caixa de seleção' ? checkValues[f['id'].toString()] : f['tipo'] == 'Tabela' ? customTables[f['id'].toString()] : f['tipo'] == 'Avaliação' ? ratingValue(customSelections[f['id'].toString()]) : f['tipo'] == 'Dinheiro' ? moneyValue(f['id'].toString(), customControllers[f['id'].toString()]!) : f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
+    final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v is List ? v.isNotEmpty : v is Map ? tableFilled(v) : v is int ? v > 0 : v != null && v.toString().isNotEmpty);
     if (!hasText && formato.isEmpty && ratingValue(avaliacao) == 0 && situacao.isEmpty && seasons.isEmpty && capaBase64.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Preencha ao menos um campo.'))); return;
     }
@@ -1250,7 +1303,7 @@ class _CategoryManagerState extends State<CategoryManager> {
         TextField(controller: name, decoration: const InputDecoration(labelText: 'Nome do campo (ex.: Local)')),
         const SizedBox(height: 12),
         DropdownButtonFormField<String>(initialValue: type, decoration: const InputDecoration(labelText: 'Tipo'),
-          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro', 'Avaliação', 'Tabela'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
+          items: ['Texto', 'Número', 'Data', 'Seleção', 'Sim/Não', 'Imagem', 'Dinheiro', 'Avaliação', 'Tabela', 'Seleção múltipla', 'Link', 'Caixa de seleção', 'Texto longo', 'Horário', 'Cor'].map((e) => DropdownMenuItem(value: e, child: Text(e))).toList(),
           onChanged: (v) => update(() => type = v ?? 'Texto')),
         if (type == 'Tabela') ...[
           const SizedBox(height: 12),
@@ -1259,13 +1312,13 @@ class _CategoryManagerState extends State<CategoryManager> {
           DropdownButtonFormField<int>(initialValue: cols, decoration: const InputDecoration(labelText: 'Colunas iniciais'), items: List.generate(20, (i) => DropdownMenuItem(value: i + 1, child: Text('${i + 1}'))), onChanged: (v) => update(() => cols = v ?? 3)),
           SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Primeira linha como cabeçalho'), value: header, onChanged: (v) => update(() => header = v)),
         ],
-        if (type == 'Seleção') ...[const SizedBox(height: 12), TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)'))],
+        if (['Seleção', 'Seleção múltipla'].contains(type)) ...[const SizedBox(height: 12), TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)'))],
       ])),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
         FilledButton(onPressed: () {
           final label = name.text.trim();
           final opts = options.text.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList();
-          if (label.isEmpty || (type == 'Seleção' && opts.isEmpty)) return;
+          if (label.isEmpty || (['Seleção', 'Seleção múltipla'].contains(type) && opts.isEmpty)) return;
           Navigator.pop(ctx, {'id': 'field_${newId()}', 'nome': label, 'tipo': type, 'opcoes': opts, if (type == 'Tabela') ...{'linhas': rows, 'colunas': cols, 'cabecalho': header}});
         }, child: const Text('Adicionar'))],
     )));
@@ -1283,7 +1336,7 @@ class _CategoryManagerState extends State<CategoryManager> {
       title: const Text('Editar campo'),
       content: Column(mainAxisSize: MainAxisSize.min, children: [
         TextField(controller: name, decoration: const InputDecoration(labelText: 'Nome')),
-        if (field['tipo'] == 'Seleção') TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)')),
+        if (['Seleção', 'Seleção múltipla'].contains(field['tipo'])) TextField(controller: options, maxLines: 4, decoration: const InputDecoration(labelText: 'Opções (uma por linha)')),
         const SizedBox(height: 8), Text('Tipo: ${field['tipo']} (fixo)', style: const TextStyle(color: silver)),
       ]),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
@@ -1291,7 +1344,7 @@ class _CategoryManagerState extends State<CategoryManager> {
     name.dispose(); options.dispose();
     if (result == null || result['nome'].toString().isEmpty) return;
     field['nome'] = result['nome'];
-    if (field['tipo'] == 'Seleção') field['opcoes'] = result['opcoes'];
+    if (['Seleção', 'Seleção múltipla'].contains(field['tipo'])) field['opcoes'] = result['opcoes'];
     await commit();
   }
   Future<void> toggleStandardField(Map<String, dynamic> category, String key) async {
