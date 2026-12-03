@@ -508,6 +508,99 @@ class _HomeState extends State<Home> {
     ));
   }
 
+  String duplicateKey(String value) {
+    var text = value.toLowerCase().trim();
+    const accents = {'á':'a','à':'a','ã':'a','â':'a','ä':'a','é':'e','ê':'e','è':'e','í':'i','ì':'i','ó':'o','ô':'o','õ':'o','ò':'o','ú':'u','ü':'u','ù':'u','ç':'c'};
+    for (final e in accents.entries) { text = text.replaceAll(e.key, e.value); }
+    return text.replaceAll(RegExp(r'\s+'), ' ');
+  }
+  List<List<Map<String, dynamic>>> duplicateGroups() {
+    final groups = <String, List<Map<String, dynamic>>>{};
+    for (final item in items) {
+      final raw = '${item[item['categoria'] == 'Sites' ? 'site' : 'nome'] ?? ''}';
+      final name = duplicateKey(raw);
+      if (name.isEmpty) continue;
+      final key = jsonEncode([item['categoria'], name]);
+      groups.putIfAbsent(key, () => []).add(item);
+    }
+    return groups.values.where((g) => g.length > 1).toList();
+  }
+  Future<void> showDuplicates() async {
+    await Navigator.push<void>(context, MaterialPageRoute(builder: (ctx) {
+      final groups = duplicateGroups();
+      return Scaffold(appBar: AppBar(title: const Text('Possíveis duplicados')), body: ListView(padding: const EdgeInsets.all(16), children: [
+        const Text('Registros da mesma categoria com nome ou endereço igual, ignorando maiúsculas, acentos e espaços repetidos. Confira antes de alterar: podem ser registros diferentes.'),
+        const SizedBox(height: 12),
+        Text('${groups.length} grupo(s) · ${groups.fold<int>(0, (n, g) => n + g.length)} registros'),
+        if (groups.isEmpty) const ListTile(title: Text('Nenhum possível duplicado encontrado.')),
+        for (final group in groups) Card(child: Column(children: [
+          ListTile(title: Text(_title(group.first)), subtitle: Text('${categoryDefs.firstWhere((c) => c['id'] == group.first['categoria'])['nome']} · ${group.length} registros')),
+          for (final item in group) ListTile(leading: const Icon(Icons.description_outlined), title: Text(_title(item)), subtitle: Text(_subtitle(item), maxLines: 3, overflow: TextOverflow.ellipsis), trailing: const Icon(Icons.edit_outlined), onTap: () async {
+            Navigator.pop(ctx);
+            await _edit('${item['categoria']}', item);
+          }),
+        ])),
+      ]));
+    }));
+  }
+  Future<void> showStatistics() async {
+    final counts = <String, int>{};
+    final totals = <String, int>{};
+    var ratings = 0;
+    var ratingSum = 0;
+    void addRating(dynamic value) {
+      final n = ratingValue(value);
+      if (n > 0) { ratings++; ratingSum += n; }
+    }
+    void addMoney(dynamic value) {
+      final match = RegExp(r'^(R\$|US\$|€|£|¥|CHF|ARS)\s+(\d+)(?:[,.](\d{1,2}))?$').firstMatch('${value ?? ''}'.trim());
+      if (match == null) return;
+      final whole = int.tryParse(match.group(2)!);
+      if (whole == null || whole > 9000000000000) return;
+      final cents = whole * 100 + int.parse((match.group(3) ?? '').padRight(2, '0'));
+      final currency = match.group(1)!;
+      totals.update(currency, (v) => v + cents, ifAbsent: () => cents);
+    }
+    for (final item in items) {
+      final category = '${item['categoria']}';
+      counts.update(category, (n) => n + 1, ifAbsent: () => 1);
+      final def = categoryDefs.firstWhere((c) => c['id'] == category);
+      if (standardFields(category).containsKey('avaliacao') && fieldVisible(def, 'avaliacao')) addRating(item['avaliacao']);
+      if (category == 'Jogos' && fieldVisible(def, 'preco')) addMoney(item['preco']);
+      for (final f in def['campos'] as List) {
+        final value = fieldValue(item, 'custom:${f['id']}');
+        if (f['tipo'] == 'Avaliação') addRating(value);
+        if (f['tipo'] == 'Dinheiro') addMoney(value);
+      }
+    }
+    final bytes = utf8.encode(Store.encode(items, categoryDefs)).length;
+    final size = bytes >= 1048576 ? '${(bytes / 1048576).toStringAsFixed(2)} MiB' : '${(bytes / 1024).toStringAsFixed(2)} KiB';
+    String money(int cents) => '${cents ~/ 100},${(cents % 100).toString().padLeft(2, '0')}';
+    await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(title: const Text('Estatísticas')), body: ListView(padding: const EdgeInsets.all(16), children: [
+      Text(Profiles.active == null ? 'Coleção atual' : 'Perfil: ${Profiles.active!['name']}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+      Card(child: Column(children: [
+        ListTile(title: const Text('Total de registros'), trailing: Text('${items.length}')),
+        ListTile(title: const Text('Categorias'), trailing: Text('${categoryDefs.length}')),
+        ListTile(title: const Text('Favoritos'), trailing: Text('${items.where((i) => i['favorito'] == true).length}')),
+        ListTile(title: const Text('Avaliação média'), subtitle: Text('$ratings avaliações preenchidas'), trailing: Text(ratings == 0 ? '—' : '${(ratingSum / ratings).toStringAsFixed(2)} / 5')),
+        ListTile(title: const Text('Tamanho estimado do JSON'), trailing: Text(size)),
+        ListTile(title: const Text('Grupos de possíveis duplicados'), trailing: Text('${duplicateGroups().length}')),
+      ])),
+      const SizedBox(height: 16),
+      const Text('Registros por categoria', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+      for (final c in categoryDefs) Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [Expanded(child: Text('${c['nome']}')), Text('${counts[c['id']] ?? 0}')]),
+        const SizedBox(height: 5),
+        LinearProgressIndicator(value: items.isEmpty ? 0.0 : (counts[c['id']] ?? 0) / items.length, color: red),
+      ])),
+      const SizedBox(height: 16),
+      const Text('Valores registrados por moeda', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+      const Text('Soma dos campos monetários ativos, sem conversão de moedas.'),
+      if (totals.isEmpty) const ListTile(title: Text('Nenhum valor informado.')),
+      for (final e in totals.entries) ListTile(title: Text(e.key), trailing: Text(money(e.value))),
+    ]))));
+  }
+
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
     try { final result = await Store.load(); if (mounted) setState(() {items = List<Map<String, dynamic>>.from(result['items']); categoryDefs = List<Map<String, dynamic>>.from(result['categorias']); loading = false;}); }
@@ -629,6 +722,8 @@ class _HomeState extends State<Home> {
     return Scaffold(appBar: AppBar(title: const Row(mainAxisSize: MainAxisSize.min, children: [Text('Ω', style: TextStyle(color: red, fontSize: 32, fontWeight: FontWeight.bold)), SizedBox(width: 10), Text('OmegaCollection')])),
       drawer: Drawer(child: SafeArea(child: ListView(children: [ListTile(leading: Profiles.active == null ? null : ProfileAvatar(photo: Profiles.active?['photoBase64'] as String?), title: const Text('OmegaCollection'), subtitle: Text(Profiles.active == null ? 'Sua coleção. Seu universo.' : 'Perfil: ${Profiles.active!["name"]}')),
         ListTile(leading: const Icon(Icons.people_outline, color: red), title: const Text('Gerenciar perfis'), onTap: loading || saving ? null : () { Navigator.pop(context); widget.onProfiles(); }),
+        ListTile(leading: const Icon(Icons.bar_chart, color: red), title: const Text('Estatísticas'), onTap: loading || saving ? null : () { Navigator.pop(context); showStatistics(); }),
+        ListTile(leading: const Icon(Icons.find_in_page_outlined, color: red), title: const Text('Verificar duplicados'), onTap: loading || saving ? null : () { Navigator.pop(context); showDuplicates(); }),
         ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _export();}),
         ListTile(leading: const Icon(Icons.file_download_outlined, color: red), title: const Text('Importar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _import();}),
         const Divider(),
