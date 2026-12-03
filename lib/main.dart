@@ -136,6 +136,35 @@ class Store {
   }
 }
 
+class VisualSettings {
+  static final font = ValueNotifier<double>(1.0);
+  static double cover = 1.0;
+  static Future<File> get file => Profiles.local('visual_${Profiles.active?['id'] ?? 'local'}.json');
+  static Future<void> load() async {
+    double nextFont = 1.0, nextCover = 1.0;
+    try {
+      final f = await file;
+      if (await f.exists()) {
+        final data = jsonDecode(await f.readAsString());
+        if (data is Map) {
+          final c = data['cover'];
+          final t = data['font'];
+          if (c is num && [0.8, 1.0, 1.25].contains(c.toDouble())) nextCover = c.toDouble();
+          if (t is num && t.isFinite) nextFont = t.toDouble().clamp(0.85, 1.2).toDouble();
+        }
+      }
+    } catch (_) { /* Preferências inválidas: usar padrão. */ }
+    cover = nextCover;
+    font.value = nextFont;
+  }
+  static Future<void> save(double c, double t) async {
+    final f = await file;
+    await f.writeAsString(jsonEncode({'cover': c, 'font': t}), flush: true);
+    cover = c;
+    font.value = t;
+  }
+}
+
 class Profiles {
   static List<Map<String, dynamic>> entries = [];
   static Map<String, dynamic>? active;
@@ -343,6 +372,12 @@ class OmegaApp extends StatelessWidget {
       outlinedButtonTheme: OutlinedButtonThemeData(style: OutlinedButton.styleFrom(foregroundColor: red, side: const BorderSide(color: red))),
       cardTheme: CardThemeData(color: const Color(0xFF22252D)),
       inputDecorationTheme: const InputDecorationTheme(border: OutlineInputBorder())),
+    builder: (context, child) => ValueListenableBuilder<double>(
+      valueListenable: VisualSettings.font,
+      builder: (context, scale, _) {
+        final media = MediaQuery.of(context);
+        return MediaQuery(data: media.copyWith(textScaler: TextScaler.linear(media.textScaler.scale(1.0) * scale)), child: child!);
+      }),
     home: const ProfileGate());
 }
 
@@ -448,12 +483,12 @@ class _HomeState extends State<Home> {
     if (viewMode == 'galeria') {
       return LayoutBuilder(builder: (ctx, constraints) => GridView.builder(
         shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (constraints.maxWidth / 210).floor().clamp(1, 6).toInt(), mainAxisExtent: 280, crossAxisSpacing: 8, mainAxisSpacing: 8),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (constraints.maxWidth / (210 * VisualSettings.cover)).floor().clamp(1, 6).toInt(), mainAxisExtent: 130 + 150 * VisualSettings.cover + 40 * (VisualSettings.font.value - 1), crossAxisSpacing: 8, mainAxisSpacing: 8),
         itemCount: records.length, itemBuilder: (ctx, index) {
           final item = records[index];
           final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria']);
           return Card(child: InkWell(onTap: saving ? null : () => _edit('${item['categoria']}', item), child: Column(children: [
-            const SizedBox(height: 8), CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 150),
+            const SizedBox(height: 8), CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 150 * VisualSettings.cover),
             Padding(padding: const EdgeInsets.all(6), child: Text(_title(item), maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center)),
             const Spacer(), recordActions(item),
           ])));
@@ -501,7 +536,8 @@ class _HomeState extends State<Home> {
     final def = categoryDefs.firstWhere((c) => c['id'] == category);
     final site = category == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty;
     return Card(child: ListTile(
-      leading: CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54),
+      minTileHeight: 54 * VisualSettings.cover + 16,
+      leading: CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54 * VisualSettings.cover),
       title: Text(_title(item)), subtitle: _recordSubtitle(item, global: selectedCategory == null),
       onTap: saving ? null : () { if (site) { _openSite('${item['site']}'); } else { _edit(category, item); } },
       trailing: recordActions(item),
@@ -543,39 +579,53 @@ class _HomeState extends State<Home> {
       ]));
     }));
   }
+  Future<void> showVisualSettings() async {
+    var cover = VisualSettings.cover;
+    var font = VisualSettings.font.value;
+    final result = await showDialog<bool>(context: context, builder: (ctx) => StatefulBuilder(
+      builder: (ctx, update) => AlertDialog(
+        title: const Text('Personalização visual'),
+        content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Tamanho das capas'),
+          Wrap(spacing: 8, children: [
+            for (final entry in const {0.8: 'Pequeno', 1.0: 'Médio', 1.25: 'Grande'}.entries)
+              ChoiceChip(label: Text(entry.value), selected: cover == entry.key, onSelected: (_) => update(() => cover = entry.key)),
+          ]),
+          const SizedBox(height: 16),
+          Text('Tamanho das fontes: ${(font * 100).round()}%'),
+          Slider(value: font, min: 0.85, max: 1.2, divisions: 7, label: '${(font * 100).round()}%', onChanged: (v) => update(() => font = v)),
+          Text('Exemplo de texto', textScaler: TextScaler.linear(font)),
+          TextButton(onPressed: () => update(() { cover = 1.0; font = 1.0; }), child: const Text('Restaurar padrão')),
+        ])),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Salvar'))],
+      )));
+    if (result != true || !mounted) return;
+    try {
+      await VisualSettings.save(cover, font);
+      if (mounted) setState(() {});
+    } catch (e) { _message('Falha ao salvar preferências: $e'); }
+  }
+
   Future<void> showStatistics() async {
     final counts = <String, int>{};
-    final totals = <String, int>{};
     var ratings = 0;
     var ratingSum = 0;
     void addRating(dynamic value) {
       final n = ratingValue(value);
       if (n > 0) { ratings++; ratingSum += n; }
     }
-    void addMoney(dynamic value) {
-      final match = RegExp(r'^(R\$|US\$|€|£|¥|CHF|ARS)\s+(\d+)(?:[,.](\d{1,2}))?$').firstMatch('${value ?? ''}'.trim());
-      if (match == null) return;
-      final whole = int.tryParse(match.group(2)!);
-      if (whole == null || whole > 9000000000000) return;
-      final cents = whole * 100 + int.parse((match.group(3) ?? '').padRight(2, '0'));
-      final currency = match.group(1)!;
-      totals.update(currency, (v) => v + cents, ifAbsent: () => cents);
-    }
     for (final item in items) {
       final category = '${item['categoria']}';
       counts.update(category, (n) => n + 1, ifAbsent: () => 1);
       final def = categoryDefs.firstWhere((c) => c['id'] == category);
       if (standardFields(category).containsKey('avaliacao') && fieldVisible(def, 'avaliacao')) addRating(item['avaliacao']);
-      if (category == 'Jogos' && fieldVisible(def, 'preco')) addMoney(item['preco']);
       for (final f in def['campos'] as List) {
         final value = fieldValue(item, 'custom:${f['id']}');
         if (f['tipo'] == 'Avaliação') addRating(value);
-        if (f['tipo'] == 'Dinheiro') addMoney(value);
       }
     }
     final bytes = utf8.encode(Store.encode(items, categoryDefs)).length;
     final size = bytes >= 1048576 ? '${(bytes / 1048576).toStringAsFixed(2)} MiB' : '${(bytes / 1024).toStringAsFixed(2)} KiB';
-    String money(int cents) => '${cents ~/ 100},${(cents % 100).toString().padLeft(2, '0')}';
     await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(title: const Text('Estatísticas')), body: ListView(padding: const EdgeInsets.all(16), children: [
       Text(Profiles.active == null ? 'Coleção atual' : 'Perfil: ${Profiles.active!['name']}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
       Card(child: Column(children: [
@@ -593,17 +643,12 @@ class _HomeState extends State<Home> {
         const SizedBox(height: 5),
         LinearProgressIndicator(value: items.isEmpty ? 0.0 : (counts[c['id']] ?? 0) / items.length, color: red),
       ])),
-      const SizedBox(height: 16),
-      const Text('Valores registrados por moeda', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-      const Text('Soma dos campos monetários ativos, sem conversão de moedas.'),
-      if (totals.isEmpty) const ListTile(title: Text('Nenhum valor informado.')),
-      for (final e in totals.entries) ListTile(title: Text(e.key), trailing: Text(money(e.value))),
     ]))));
   }
 
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
-    try { final result = await Store.load(); if (mounted) setState(() {items = List<Map<String, dynamic>>.from(result['items']); categoryDefs = List<Map<String, dynamic>>.from(result['categorias']); loading = false;}); }
+    try { await VisualSettings.load(); final result = await Store.load(); if (mounted) setState(() {items = List<Map<String, dynamic>>.from(result['items']); categoryDefs = List<Map<String, dynamic>>.from(result['categorias']); loading = false;}); }
     catch (e) { if (mounted) {setState(() => loading = false); _message('Erro ao carregar: $e');} }
   }
   void _message(String text) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text))); }
@@ -721,7 +766,8 @@ class _HomeState extends State<Home> {
     final visibleCategories = categoryDefs.where((c) => c['oculta'] != true && items.any((i) => i['categoria'] == c['id'])).map((e) => e['id'].toString()).toList();
     return Scaffold(appBar: AppBar(title: const Row(mainAxisSize: MainAxisSize.min, children: [Text('Ω', style: TextStyle(color: red, fontSize: 32, fontWeight: FontWeight.bold)), SizedBox(width: 10), Text('OmegaCollection')])),
       drawer: Drawer(child: SafeArea(child: ListView(children: [ListTile(leading: Profiles.active == null ? null : ProfileAvatar(photo: Profiles.active?['photoBase64'] as String?), title: const Text('OmegaCollection'), subtitle: Text(Profiles.active == null ? 'Sua coleção. Seu universo.' : 'Perfil: ${Profiles.active!["name"]}')),
-        ListTile(leading: const Icon(Icons.people_outline, color: red), title: const Text('Gerenciar perfis'), onTap: loading || saving ? null : () { Navigator.pop(context); widget.onProfiles(); }),
+        ListTile(leading: const Icon(Icons.people_outline, color: red), title: const Text('Gerenciar perfis'), onTap: loading || saving ? null : () { Navigator.pop(context); VisualSettings.font.value = 1.0; widget.onProfiles(); }),
+        ListTile(leading: const Icon(Icons.tune, color: red), title: const Text('Personalização visual'), onTap: loading || saving ? null : () { Navigator.pop(context); showVisualSettings(); }),
         ListTile(leading: const Icon(Icons.bar_chart, color: red), title: const Text('Estatísticas'), onTap: loading || saving ? null : () { Navigator.pop(context); showStatistics(); }),
         ListTile(leading: const Icon(Icons.find_in_page_outlined, color: red), title: const Text('Verificar duplicados'), onTap: loading || saving ? null : () { Navigator.pop(context); showDuplicates(); }),
         ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _export();}),
@@ -765,8 +811,8 @@ class _HomeState extends State<Home> {
             builder: (context, constraints) => GridView.count(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              crossAxisCount: constraints.maxWidth >= 850 ? 4 : constraints.maxWidth >= 480 ? 3 : 2,
-              childAspectRatio: 1.45,
+              crossAxisCount: (constraints.maxWidth / (220 * VisualSettings.cover)).floor().clamp(1, 6).toInt(),
+              mainAxisExtent: 155 * VisualSettings.cover + 35 * VisualSettings.font.value,
               mainAxisSpacing: 12,
               crossAxisSpacing: 12,
               children: [
