@@ -830,7 +830,7 @@ class _HomeState extends State<Home> {
         if (!mounted) return;
         final defaults = await showDialog<bool>(context: context, barrierDismissible: false, builder: (ctx) => PopScope(canPop: false, child: AlertDialog(
           title: const Text('Carregar categorias padrão?'),
-          content: const Text('Deseja começar com Filmes, Séries, Livros, Jogos e Sites? Você também pode começar sem categorias.'),
+          content: const Text('Deseja começar com Filmes, Séries, Livros, Jogos e Sites?'),
           actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Não')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Sim'))],
         )));
         if (!mounted) return;
@@ -883,7 +883,22 @@ class _HomeState extends State<Home> {
       _message('Backup exportado.');
     } catch (e) { _message('Falha ao exportar: $e'); }
   }
+  String mergeKey(dynamic value) {
+    dynamic canonical(dynamic v) {
+      if (v is Map) {
+        final keys = v.keys.map((k) => k.toString()).toList()..sort();
+        return {for (final k in keys) k: canonical(v[k])};
+      }
+      if (v is List) return v.map(canonical).toList();
+      return v;
+    }
+    return jsonEncode(canonical(value));
+  }
+  String recordMergeKey(Map<String, dynamic> record) => mergeKey(
+    Map<String, dynamic>.from(record)..remove('id')..remove('criadoEm')..remove('favorito'));
+
   Future<void> _import() async {
+    if (loading || saving) return;
     try {
       final picked = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['json'], withData: true);
       if (picked == null) return;
@@ -894,12 +909,92 @@ class _HomeState extends State<Home> {
       final imported = List<Map<String, dynamic>>.from(decoded['items']);
       final importedCats = List<Map<String, dynamic>>.from(decoded['categorias']);
       if (!mounted) return;
-      final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      final mode = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
         title: const Text('Importar backup?'),
-        content: const Text('Isso substituirá todos os registros atuais. Exporte um backup antes, se necessário.'),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Substituir'))]));
-      if (ok == true) {await _persist(imported, importedCats); setState(() {stopSelection(); selectedCategory = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();}); _message('Coleção importada.');}
+        content: Text('${imported.length} registro(s) e ${importedCats.length} categoria(s).\n\nMesclar: acrescenta dados sem substituir a coleção atual.\nSubstituir: troca toda a coleção pelo backup.'),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'replace'), child: const Text('Substituir')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'merge'), child: const Text('Mesclar'))]));
+      if (!mounted || mode == null || loading || saving) return;
+      if (mode == 'replace') {
+        final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+          title: const Text('Substituir coleção?'),
+          content: const Text('Todos os registros e categorias atuais serão substituídos. Exporte um backup antes, se necessário.'),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Substituir'))]));
+        if (!mounted || ok != true || loading || saving) return;
+      }
+      final nextCats = mode == 'replace' ? importedCats : (jsonDecode(jsonEncode(categoryDefs)) as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+      final next = mode == 'replace' ? imported : [...items];
+      var added = 0, skipped = 0;
+      if (mode == 'merge') {
+        final usedCats = nextCats.map((c) => '${c['id']}').toSet();
+        final usedRecords = next.map((r) => '${r['id']}').toSet();
+        var serial = DateTime.now().microsecondsSinceEpoch;
+        String fresh(Set<String> used, [String prefix = '']) {
+          String id;
+          do { id = '$prefix${serial++}'; } while (!used.add(id));
+          return id;
+        }
+        final catMap = <String, String>{};
+        final fieldMaps = <String, Map<String, String>>{};
+        for (final incoming in importedCats) {
+          final oldId = '${incoming['id']}';
+          final fields = <String, String>{};
+          fieldMaps[oldId] = fields;
+          final candidates = nextCats.where((c) => c['id'] == oldId && (categories.contains(oldId) || c['nome'] == incoming['nome'])).toList();
+          if (candidates.isEmpty && !categories.contains(oldId)) {
+            candidates.addAll(nextCats.where((c) => !categories.contains('${c['id']}') && c['nome'] == incoming['nome']));
+          }
+          if (candidates.isEmpty) {
+            final id = usedCats.add(oldId) ? oldId : fresh(usedCats, 'custom_');
+            catMap[oldId] = id;
+            nextCats.add({...incoming, 'id': id});
+            continue;
+          }
+          final target = candidates.first;
+          catMap[oldId] = '${target['id']}';
+          final targetFields = (target['campos'] as List).map((f) => Map<String, dynamic>.from(f as Map)).toList();
+          final usedFields = targetFields.map((f) => '${f['id']}').toSet();
+          String signature(Map<String, dynamic> f) => mergeKey(Map<String, dynamic>.from(f)..remove('id'));
+          for (final raw in incoming['campos'] as List) {
+            final f = Map<String, dynamic>.from(raw as Map);
+            final fid = '${f['id']}';
+            final matches = targetFields.where((x) => signature(x) == signature(f)).toList();
+            final exact = matches.where((x) => '${x['id']}' == fid).toList();
+            if (exact.isNotEmpty || matches.isNotEmpty) {
+              fields[fid] = '${(exact.isNotEmpty ? exact.first : matches.first)['id']}';
+            } else {
+              final id = usedFields.add(fid) ? fid : fresh(usedFields);
+              fields[fid] = id;
+              targetFields.add({...f, 'id': id});
+            }
+          }
+          target['campos'] = targetFields;
+        }
+        final keys = next.map(recordMergeKey).toSet();
+        for (final source in imported) {
+          final oldCat = '${source['categoria']}';
+          final record = {...source, 'categoria': catMap[oldCat]!};
+          final values = source['personalizados'];
+          if (values is Map) {
+            final mapping = fieldMaps[oldCat]!;
+            record['personalizados'] = {for (final e in values.entries) mapping['${e.key}'] ?? '${e.key}': e.value};
+          }
+          if (!keys.add(recordMergeKey(record))) { skipped++; continue; }
+          final id = '${record['id'] ?? ''}';
+          if (id.isEmpty || !usedRecords.add(id)) record['id'] = fresh(usedRecords);
+          next.add(record);
+          added++;
+        }
+      }
+      setState(() => saving = true);
+      try {
+        await Store.save(next, nextCats);
+        if (!mounted) return;
+        setState(() {items = next; categoryDefs = nextCats; stopSelection(); selectedCategory = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();});
+        _message(mode == 'merge' ? 'Mesclagem concluída: $added acrescentado(s), $skipped idêntico(s) ignorado(s).' : 'Coleção importada.');
+      } finally { if (mounted) setState(() => saving = false); }
     } catch (e) { _message('Falha ao importar: $e'); }
   }
   Future<void> _reset() async {
