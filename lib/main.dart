@@ -478,6 +478,73 @@ class _HomeState extends State<Home> {
     if (category == null) return;
     await _persist(items, categoryDefs.map((c) => c['id'] == category ? {...c, 'visualizacao': mode} : c).toList());
   }
+  bool selecting = false;
+  final Set<String> selectedIds = {};
+  void stopSelection() { selecting = false; selectedIds.clear(); }
+  void selectRecord(Map<String, dynamic> item) {
+    setState(() { final id = '${item['id']}'; if (!selectedIds.add(id)) selectedIds.remove(id); });
+  }
+  Future<void> bulkAction(String action) async {
+    if (saving) return;
+    final ids = displayedRecords.map((e) => '${e['id']}').where(selectedIds.contains).toSet();
+    if (ids.isEmpty) return;
+    if (action == 'delete') {
+      final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(title: Text('Excluir ${ids.length} registros?'), content: const Text('Esta ação não pode ser desfeita.'), actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir'))]));
+      if (ok != true || !mounted) return;
+    }
+    final next = <Map<String, dynamic>>[];
+    final used = items.map((e) => '${e['id']}').toSet();
+    var stamp = DateTime.now().microsecondsSinceEpoch;
+    for (final item in items) {
+      if (!ids.contains('${item['id']}')) { next.add(item); continue; }
+      if (action == 'delete') continue;
+      if (action == 'duplicate') {
+        next.add(item);
+        while (used.contains('$stamp')) { stamp++; }
+        final id = '$stamp'; used.add(id); stamp++;
+        next.add({...Map<String, dynamic>.from(jsonDecode(jsonEncode(item)) as Map), 'id': id, 'criadoEm': DateTime.now().toUtc().toIso8601String(), 'favorito': false});
+      } else { next.add({...item, 'favorito': action == 'favorite'}); }
+    }
+    await _persist(next);
+    if (mounted) setState(stopSelection);
+  }
+  Widget selectionControls() {
+    final visible = displayedRecords.map((e) => '${e['id']}').toSet();
+    final count = visible.where(selectedIds.contains).length;
+    return Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+      Text('$count selecionados'),
+      TextButton(onPressed: saving ? null : () => setState(() => selectedIds.addAll(visible)), child: const Text('Selecionar todos')),
+      TextButton(onPressed: saving ? null : () => setState(() { for (final id in visible) { if (!selectedIds.add(id)) selectedIds.remove(id); } }), child: const Text('Inverter seleção')),
+      PopupMenuButton<String>(enabled: count > 0 && !saving, onSelected: bulkAction, itemBuilder: (_) => const [PopupMenuItem(value: 'favorite', child: Text('Marcar favoritos')), PopupMenuItem(value: 'unfavorite', child: Text('Desmarcar favoritos')), PopupMenuItem(value: 'duplicate', child: Text('Duplicar selecionados')), PopupMenuItem(value: 'delete', child: Text('Excluir selecionados'))], child: const Padding(padding: EdgeInsets.all(8), child: Text('Ações em massa'))),
+      TextButton(onPressed: saving ? null : () => setState(stopSelection), child: const Text('Cancelar')),
+    ]);
+  }
+  Widget categoryStatistics() {
+    final category = selectedCategory!;
+    final def = categoryDefs.firstWhere((c) => c['id'] == category);
+    final records = items.where((e) => e['categoria'] == category).toList();
+    final fields = <String, String>{if (category == 'Jogos' && fieldVisible(def, 'preco')) 'preco': 'Preço pago', for (final f in def['campos'] as List) if (f['tipo'] == 'Dinheiro') 'custom:${f['id']}': '${f['nome']}'};
+    final totals = <Widget>[];
+    for (final field in fields.entries) {
+      final groups = <String, List<double>>{};
+      for (final record in records) {
+        final raw = '${fieldValue(record, field.key) ?? ''}'.trim();
+        if (raw.isEmpty) continue;
+        final parts = raw.split(RegExp(r'\s+'));
+        final currency = parts.length > 1 ? parts.first : 'R\$';
+        final value = double.tryParse(parts.last.replaceAll(',', '.'));
+        if (value == null || !value.isFinite) continue;
+        groups.putIfAbsent(currency, () => []).add(value);
+      }
+      for (final group in groups.entries) {
+        final values = group.value;
+        final sum = values.fold<double>(0, (a, b) => a + b);
+        String fmt(double v) => '${group.key} ${v.toStringAsFixed(2).replaceAll('.', ',')}';
+        totals.add(ListTile(title: Text('${field.value} · ${group.key}'), subtitle: Text('${values.length} registros com valor\nMédia: ${fmt(sum / values.length)} · Menor: ${fmt(values.reduce((a,b) => a < b ? a : b))} · Maior: ${fmt(values.reduce((a,b) => a > b ? a : b))}'), trailing: Text(fmt(sum))));
+      }
+    }
+    return Card(child: ExpansionTile(title: const Text('Estatísticas da categoria'), subtitle: Text('${records.length} registros'), children: totals.isEmpty ? [ListTile(title: Text('Quantidade de registros: ${records.length}'))] : totals));
+  }
   Widget recordsView() {
     final records = displayedRecords;
     if (viewMode == 'galeria') {
@@ -487,7 +554,7 @@ class _HomeState extends State<Home> {
         itemCount: records.length, itemBuilder: (ctx, index) {
           final item = records[index];
           final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria']);
-          return Card(child: InkWell(onTap: saving ? null : () => _edit('${item['categoria']}', item), child: Column(children: [
+          return Card(child: InkWell(onTap: saving ? null : () => selecting ? selectRecord(item) : _edit('${item['categoria']}', item), child: Column(children: [
             const SizedBox(height: 8), CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 150 * VisualSettings.cover),
             Padding(padding: const EdgeInsets.all(6), child: Text(_title(item), maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center)),
             const Spacer(), recordActions(item),
@@ -499,7 +566,7 @@ class _HomeState extends State<Home> {
       return SingleChildScrollView(scrollDirection: Axis.horizontal, child: DataTable(
         columns: [for (final label in fields.values) DataColumn(label: Text(label)), const DataColumn(label: Text('Ações'))],
         rows: [for (final item in records) DataRow(cells: [
-          for (final key in fields.keys) DataCell(ConstrainedBox(constraints: const BoxConstraints(maxWidth: 220), child: Text(key == 'nome' ? _title(item) : filterText(fieldValue(item, key)), maxLines: 2, overflow: TextOverflow.ellipsis)), onTap: saving ? null : () => _edit('${item['categoria']}', item)),
+          for (final key in fields.keys) DataCell(ConstrainedBox(constraints: const BoxConstraints(maxWidth: 220), child: Text(key == 'nome' ? _title(item) : filterText(fieldValue(item, key)), maxLines: 2, overflow: TextOverflow.ellipsis)), onTap: saving ? null : () => selecting ? selectRecord(item) : _edit('${item['categoria']}', item)),
           DataCell(recordActions(item)),
         ])],
       ));
@@ -509,8 +576,9 @@ class _HomeState extends State<Home> {
   Widget recordControls() {
     final options = <String, String>{'original': 'Ordem original', 'title': 'Nome', 'created': 'Data de criação', 'avaliacao': 'Avaliação', if (selectedCategory != null) ...fieldOptions(selectedCategory!, numeric: true)};
     return Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
-      FilterChip(label: const Text('Favoritos'), avatar: Icon(favoritesOnly ? Icons.favorite : Icons.favorite_border, color: red), selected: favoritesOnly, onSelected: (v) => setState(() => favoritesOnly = v)),
+      FilterChip(label: const Text('Favoritos'), avatar: Icon(favoritesOnly ? Icons.favorite : Icons.favorite_border, color: red), selected: favoritesOnly, onSelected: (v) => setState(() { selectedIds.clear(); favoritesOnly = v; })),
       if (selectedCategory != null || favoritesOnly || search.trim().isNotEmpty) ...[
+        OutlinedButton.icon(onPressed: saving ? null : () => setState(() { if (selecting) { stopSelection(); } else { selecting = true; } }), icon: const Icon(Icons.checklist), label: Text(selecting ? 'Sair da seleção' : 'Selecionar registros')),
         DropdownButton<String>(value: options.containsKey(sortBy[scope]) ? sortBy[scope] : 'original', items: options.entries.map((e) => DropdownMenuItem(value: e.key, child: Text(e.value))).toList(), onChanged: (v) => setState(() => sortBy[scope] = v ?? 'original')),
         IconButton(tooltip: 'Inverter ordem', onPressed: () => setState(() => descending[scope] = !(descending[scope] ?? false)), icon: Icon(descending[scope] == true ? Icons.arrow_downward : Icons.arrow_upward)),
         if (selectedCategory != null) DropdownButton<String>(value: ['lista', 'galeria', 'planilha'].contains(viewMode) ? viewMode : 'lista', items: const [DropdownMenuItem(value: 'lista', child: Text('Lista')), DropdownMenuItem(value: 'galeria', child: Text('Galeria')), DropdownMenuItem(value: 'planilha', child: Text('Planilha'))], onChanged: saving ? null : (v) { if (v != null) changeView(v); }),
@@ -519,6 +587,7 @@ class _HomeState extends State<Home> {
     ]);
   }
   Widget recordActions(Map<String, dynamic> item) {
+    if (selecting) return Checkbox(value: selectedIds.contains('${item['id']}'), onChanged: saving ? null : (_) => selectRecord(item));
     final category = '${item['categoria']}';
     final site = category == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty;
     return Row(mainAxisSize: MainAxisSize.min, children: [
@@ -539,7 +608,7 @@ class _HomeState extends State<Home> {
       minTileHeight: 54 * VisualSettings.cover + 16,
       leading: CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54 * VisualSettings.cover),
       title: Text(_title(item)), subtitle: _recordSubtitle(item, global: selectedCategory == null),
-      onTap: saving ? null : () { if (site) { _openSite('${item['site']}'); } else { _edit(category, item); } },
+      onTap: saving ? null : () { if (selecting) { selectRecord(item); } else if (site) { _openSite('${item['site']}'); } else { _edit(category, item); } },
       trailing: recordActions(item),
     ));
   }
@@ -709,7 +778,7 @@ class _HomeState extends State<Home> {
         content: const Text('Isso substituirá todos os registros atuais. Exporte um backup antes, se necessário.'),
         actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Substituir'))]));
-      if (ok == true) {await _persist(imported, importedCats); setState(() {selectedCategory = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();}); _message('Coleção importada.');}
+      if (ok == true) {await _persist(imported, importedCats); setState(() {stopSelection(); selectedCategory = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();}); _message('Coleção importada.');}
     } catch (e) { _message('Falha ao importar: $e'); }
   }
   Future<void> _reset() async {
@@ -796,14 +865,16 @@ class _HomeState extends State<Home> {
       ]),
       body: loading ? const Center(child: CircularProgressIndicator()) : ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 96), children: [
         if (selectedCategory != null) ...[
-          Row(children: [IconButton(onPressed: () => setState(() {selectedCategory = null; search = '';}), icon: const Icon(Icons.arrow_back)),
+          Row(children: [IconButton(onPressed: () => setState(() {stopSelection(); selectedCategory = null; search = '';}), icon: const Icon(Icons.arrow_back)),
             Expanded(child: Text(categoryDefs.firstWhere((e) => e['id'] == selectedCategory)['nome'].toString(), style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)))]),
           const SizedBox(height: 12),
         ],
-        TextField(key: ValueKey(selectedCategory), onChanged: (v) => setState(() => search = v.toLowerCase()),
+        TextField(key: ValueKey(selectedCategory), onChanged: (v) => setState(() { selectedIds.clear(); search = v.toLowerCase(); }),
           decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: selectedCategory == null ? 'Pesquisar em todos os registros...' : 'Pesquisar registros...')),
         const SizedBox(height: 8),
         recordControls(),
+        if (selecting) selectionControls(),
+        if (selectedCategory != null) categoryStatistics(),
         const SizedBox(height: 18),
         if (selectedCategory == null && search.trim().isEmpty && !favoritesOnly) ...[
           if (visibleCategories.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 64), child: Center(child: Text('Nenhuma categoria com registros visíveis.\nToque em Novo registro ou gerencie suas categorias.', textAlign: TextAlign.center))),
@@ -822,7 +893,7 @@ class _HomeState extends State<Home> {
                   Card(
                     clipBehavior: Clip.antiAlias,
                     child: InkWell(
-                      onTap: () => setState(() { selectedCategory = category; search = ''; }),
+                      onTap: () => setState(() { stopSelection(); selectedCategory = category; search = ''; }),
                       child: Padding(
                         padding: const EdgeInsets.all(12),
                         child: Column(
