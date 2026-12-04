@@ -588,7 +588,7 @@ class _HomeState extends State<Home> {
         content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
           const Text('Tamanho das capas'),
           Wrap(spacing: 8, children: [
-            for (final entry in const {0.8: 'Pequeno', 1.0: 'Médio', 1.25: 'Grande'}.entries)
+            for (final entry in {0.8: 'Pequeno', 1.0: 'Médio', 1.25: 'Grande'}.entries)
               ChoiceChip(label: Text(entry.value), selected: cover == entry.key, onSelected: (_) => update(() => cover = entry.key)),
           ]),
           const SizedBox(height: 16),
@@ -808,13 +808,15 @@ class _HomeState extends State<Home> {
         if (selectedCategory == null && search.trim().isEmpty && !favoritesOnly) ...[
           if (visibleCategories.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 64), child: Center(child: Text('Nenhuma categoria com registros visíveis.\nToque em Novo registro ou gerencie suas categorias.', textAlign: TextAlign.center))),
           LayoutBuilder(
-            builder: (context, constraints) => GridView.count(
+            builder: (context, constraints) => GridView(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              crossAxisCount: (constraints.maxWidth / (220 * VisualSettings.cover)).floor().clamp(1, 6).toInt(),
-              mainAxisExtent: 155 * VisualSettings.cover + 35 * VisualSettings.font.value,
-              mainAxisSpacing: 12,
-              crossAxisSpacing: 12,
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: (constraints.maxWidth / (220 * VisualSettings.cover)).floor().clamp(1, 6).toInt(),
+                mainAxisExtent: 155 * VisualSettings.cover + 35 * VisualSettings.font.value,
+                mainAxisSpacing: 12,
+                crossAxisSpacing: 12,
+              ),
               children: [
                 for (final category in visibleCategories)
                   Card(
