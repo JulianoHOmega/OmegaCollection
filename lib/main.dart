@@ -36,6 +36,112 @@ const bg = Color(0xFF111216);
 const categories = ['Filmes', 'Séries', 'Livros', 'Jogos', 'Sites'];
 const builtinIcons = [Icons.movie_outlined, Icons.tv_outlined, Icons.menu_book_outlined, Icons.sports_esports_outlined, Icons.language_outlined];
 IconData categoryIcon(String category) => categories.contains(category) ? builtinIcons[categories.indexOf(category)] : Icons.category_outlined;
+const categoryIconChoices = <String, IconData>{
+  'movie': Icons.movie,
+  'tv': Icons.tv,
+  'menu_book': Icons.menu_book,
+  'sports_esports': Icons.sports_esports,
+  'language': Icons.language,
+  'music_note': Icons.music_note,
+  'directions_car': Icons.directions_car,
+  'directions_bike': Icons.directions_bike,
+  'camera_alt': Icons.camera_alt,
+  'computer': Icons.computer,
+  'smartphone': Icons.smartphone,
+  'headphones': Icons.headphones,
+  'monetization_on': Icons.monetization_on,
+  'account_balance_wallet': Icons.account_balance_wallet,
+  'shopping_cart': Icons.shopping_cart,
+  'home': Icons.home,
+  'build': Icons.build,
+  'checkroom': Icons.checkroom,
+  'watch': Icons.watch,
+  'flight': Icons.flight,
+  'restaurant': Icons.restaurant,
+  'local_cafe': Icons.local_cafe,
+  'pets': Icons.pets,
+  'local_florist': Icons.local_florist,
+  'favorite': Icons.favorite,
+  'star': Icons.star,
+  'card_giftcard': Icons.card_giftcard,
+  'folder': Icons.folder,
+  'archive': Icons.archive,
+  'school': Icons.school,
+  'work': Icons.work,
+  'fitness_center': Icons.fitness_center,
+  'sports_soccer': Icons.sports_soccer,
+  'sports_basketball': Icons.sports_basketball,
+  'beach_access': Icons.beach_access,
+  'landscape': Icons.landscape,
+  'map': Icons.map,
+  'public': Icons.public,
+  'location_on': Icons.location_on,
+  'train': Icons.train,
+  'directions_bus': Icons.directions_bus,
+  'local_shipping': Icons.local_shipping,
+  'book': Icons.book,
+  'library_books': Icons.library_books,
+  'palette': Icons.palette,
+  'brush': Icons.brush,
+  'photo': Icons.photo,
+  'image': Icons.image,
+  'videocam': Icons.videocam,
+  'mic': Icons.mic,
+  'radio': Icons.radio,
+  'cake': Icons.cake,
+  'local_pizza': Icons.local_pizza,
+  'shopping_bag': Icons.shopping_bag,
+  'store': Icons.store,
+  'credit_card': Icons.credit_card,
+  'receipt': Icons.receipt,
+  'event': Icons.event,
+  'schedule': Icons.schedule,
+  'alarm': Icons.alarm,
+  'today': Icons.today,
+  'assignment': Icons.assignment,
+  'list': Icons.list,
+  'grid_on': Icons.grid_on,
+  'dashboard': Icons.dashboard,
+  'science': Icons.science,
+  'medical_services': Icons.medical_services,
+  'local_hospital': Icons.local_hospital,
+  'lightbulb': Icons.lightbulb,
+  'agriculture': Icons.agriculture,
+  'eco': Icons.eco,
+  'wb_sunny': Icons.wb_sunny,
+  'cloud': Icons.cloud,
+  'ac_unit': Icons.ac_unit,
+  'fireplace': Icons.fireplace,
+  'kitchen': Icons.kitchen,
+  'chair': Icons.chair,
+  'bed': Icons.bed,
+  'weekend': Icons.weekend,
+  'child_care': Icons.child_care,
+  'toys': Icons.toys,
+  'extension': Icons.extension,
+  'casino': Icons.casino,
+  'emoji_events': Icons.emoji_events,
+  'flag': Icons.flag,
+  'security': Icons.security,
+  'lock': Icons.lock,
+  'vpn_key': Icons.vpn_key,
+  'email': Icons.email,
+  'chat': Icons.chat,
+  'phone': Icons.phone,
+  'contacts': Icons.contacts,
+  'people': Icons.people,
+  'person': Icons.person,
+  'business': Icons.business,
+  'apartment': Icons.apartment,
+  'museum': Icons.museum,
+  'music_video': Icons.music_video,
+  'album': Icons.album,
+ };
+IconData chosenCategoryIcon(Map<String, dynamic> category) => categoryIconChoices[category['icone']] ?? categoryIcon('${category['id']}');
+Color chosenCategoryColor(Map<String, dynamic> category) {
+  final value = int.tryParse('${category['corIcone'] ?? ''}', radix: 16);
+  return value != null && value >= 0 && value <= 0xFFFFFF ? Color(0xFF000000 | value) : red;
+}
 String newId() => DateTime.now().microsecondsSinceEpoch.toString();
 Map<String, dynamic> defaultCategory(String name) => {'id': name, 'nome': name, 'padrao': true, 'oculta': false, 'campos': <dynamic>[]};
 
@@ -717,7 +823,22 @@ class _HomeState extends State<Home> {
 
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
-    try { await VisualSettings.load(); final result = await Store.load(); if (mounted) setState(() {items = List<Map<String, dynamic>>.from(result['items']); categoryDefs = List<Map<String, dynamic>>.from(result['categorias']); loading = false;}); }
+    try {
+      await VisualSettings.load();
+      final f = await Store.file;
+      if (!await f.exists()) {
+        if (!mounted) return;
+        final defaults = await showDialog<bool>(context: context, barrierDismissible: false, builder: (ctx) => PopScope(canPop: false, child: AlertDialog(
+          title: const Text('Carregar categorias padrão?'),
+          content: const Text('Deseja começar com Filmes, Séries, Livros, Jogos e Sites? Você também pode começar sem categorias.'),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Não')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Sim'))],
+        )));
+        if (!mounted) return;
+        await Store.save([], defaults == true ? categories.map(defaultCategory).toList() : []);
+      }
+      final result = await Store.load();
+      if (mounted) setState(() {items = List<Map<String, dynamic>>.from(result['items']); categoryDefs = List<Map<String, dynamic>>.from(result['categorias']); loading = false;});
+    }
     catch (e) { if (mounted) {setState(() => loading = false); _message('Erro ao carregar: $e');} }
   }
   void _message(String text) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text))); }
@@ -802,7 +923,7 @@ class _HomeState extends State<Home> {
     if (ok != true || !mounted || loading || saving) return;
     setState(() => loading = true);
     try {
-      await Store.reset();
+      await Store.save([], categories.map(defaultCategory).toList());
       if (!mounted) return;
       setState(() {
         items = [];
@@ -849,17 +970,17 @@ class _HomeState extends State<Home> {
           onTap: loading || saving ? null : () { Navigator.pop(context); _reset(); },
         ),
         ]))),
-      floatingActionButton: loading || saving ? null : Row(mainAxisSize: MainAxisSize.min, children: [
+      floatingActionButton: loading || saving ? null : Wrap(alignment: WrapAlignment.end, spacing: 8, runSpacing: 8, children: [
+        Builder(builder: (ctx) => FloatingActionButton.extended(heroTag: 'options', backgroundColor: const Color(0xFF25262B), foregroundColor: Colors.white, icon: const Icon(Icons.menu), label: const Text('Opções'), onPressed: () => Scaffold.of(ctx).openDrawer())),
         FloatingActionButton.extended(
           heroTag: 'manage_categories',
           backgroundColor: const Color(0xFF25262B), foregroundColor: Colors.white,
           icon: const Icon(Icons.tune), label: const Text('Gerenciar categorias'),
           onPressed: _manageCategories,
         ),
-        const SizedBox(width: 12),
         FloatingActionButton.extended(heroTag: 'new_record', backgroundColor: red, foregroundColor: Colors.white, icon: const Icon(Icons.add), label: const Text('Novo registro'), onPressed: () async {
         final category = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [const ListTile(title: Text('Escolha a categoria')),
-          for (final c in categoryDefs.where((e) => e['oculta'] != true)) ListTile(leading: Icon(categoryIcon(c['id'].toString())), title: Text(c['nome'].toString()), onTap: () => Navigator.pop(ctx, c['id']))])));
+          for (final c in categoryDefs.where((e) => e['oculta'] != true)) ListTile(leading: Icon(chosenCategoryIcon(c), color: chosenCategoryColor(c)), title: Text(c['nome'].toString()), onTap: () => Navigator.pop(ctx, c['id']))])));
         if (category != null) _edit(category);
       }),
       ]),
@@ -1412,7 +1533,7 @@ class CategoryCover extends StatelessWidget {
   const CategoryCover({super.key, required this.category});
   @override
   Widget build(BuildContext context) {
-    final fallback = Icon(categoryIcon(category['id'].toString()), color: red, size: 34);
+    final fallback = Icon(chosenCategoryIcon(category), color: chosenCategoryColor(category), size: 34);
     final value = '${category['capaBase64'] ?? ''}';
     if (value.isEmpty) return Center(child: fallback);
     try {
@@ -1487,6 +1608,30 @@ class _CategoryManagerState extends State<CategoryManager> {
     final order = await chooseOrder('Reordenar campos', orderedFieldLabels(category));
     if (order == null || !mounted) return;
     category['ordemCampos'] = order;
+    await commit();
+  }
+  Future<void> chooseCategoryIcon(Map<String, dynamic> category) async {
+    String? chosen = category['icone'] as String?;
+    String color = '${category['corIcone'] ?? 'C81024'}';
+    const colors = ['C81024', 'C7CBD2', '3B82F6', '22C55E', 'EAB308', 'F97316', 'A855F7', 'EC4899', 'FFFFFF'];
+    final ok = await showDialog<bool>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(
+      title: const Text('Ícone da categoria'),
+      content: SizedBox(width: 420, child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Icon(categoryIconChoices[chosen] ?? categoryIcon('${category['id']}'), size: 48, color: chosenCategoryColor({'corIcone': color})),
+        const SizedBox(height: 8),
+        Flexible(child: GridView.count(shrinkWrap: true, crossAxisCount: 5, children: [
+          for (final entry in categoryIconChoices.entries) IconButton(tooltip: entry.key.replaceAll('_', ' '), onPressed: () => update(() => chosen = entry.key), icon: Icon(entry.value, color: chosen == entry.key ? chosenCategoryColor({'corIcone': color}) : silver)),
+        ])),
+        const Text('Cor do ícone'),
+        Wrap(children: [for (final c in colors) IconButton(onPressed: () => update(() => color = c), icon: Icon(color == c ? Icons.check_circle : Icons.circle, color: chosenCategoryColor({'corIcone': c})))]),
+        TextButton(onPressed: () => update(() { chosen = null; color = 'C81024'; }), child: const Text('Restaurar ícone padrão')),
+        if ('${category['capaBase64'] ?? ''}'.isNotEmpty) const Text('A capa tem prioridade sobre o ícone.'),
+      ])),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Salvar'))],
+    )));
+    if (ok != true || !mounted) return;
+    if (chosen == null) { category.remove('icone'); } else { category['icone'] = chosen; }
+    category['corIcone'] = color;
     await commit();
   }
   Future<void> changeCategoryCover(Map<String, dynamic> category) async {
@@ -1655,6 +1800,7 @@ class _CategoryManagerState extends State<CategoryManager> {
             if ('${category['capaBase64'] ?? ''}'.isNotEmpty)
               SizedBox(width: 240, height: 135, child: CategoryCover(category: category)),
             Wrap(alignment: WrapAlignment.center, children: [
+              TextButton.icon(onPressed: () => chooseCategoryIcon(category), icon: const Icon(Icons.category_outlined), label: const Text('Escolher ícone')),
               TextButton.icon(onPressed: () => changeCategoryCover(category), icon: const Icon(Icons.image_outlined),
                 label: Text('${category['capaBase64'] ?? ''}'.isEmpty ? 'Escolher capa' : 'Alterar capa')),
               if ('${category['capaBase64'] ?? ''}'.isNotEmpty)
@@ -1679,6 +1825,11 @@ class _CategoryManagerState extends State<CategoryManager> {
           const SizedBox(height: 8),
         ],
       )),
+      if (categories.any((name) => !defs.any((e) => e['id'] == name)))
+        OutlinedButton.icon(onPressed: () async {
+          defs.addAll(categories.where((name) => !defs.any((e) => e['id'] == name)).map(defaultCategory).toList());
+          await commit();
+        }, icon: const Icon(Icons.restore), label: const Text('Carregar categorias padrão')),
       for (final builtin in categories.where((name) => !defs.any((e) => e['id'] == name)))
         ListTile(leading: const Icon(Icons.restore, color: red), title: Text('Restaurar $builtin'),
           subtitle: const Text('Recriar categoria padrão vazia'),
