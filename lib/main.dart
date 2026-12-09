@@ -34,6 +34,50 @@ const red = Color(0xFFC81024);
 const silver = Color(0xFFC7CBD2);
 const bg = Color(0xFF111216);
 const categories = ['Filmes', 'Séries', 'Livros', 'Jogos', 'Sites'];
+const categoryOrderLabels = <String, String>{
+  'recent': 'Alteração mais recente',
+  'alphabetical': 'Alfabética (A–Z)',
+  'count': 'Quantidade de registros',
+  'manual': 'Personalizada',
+};
+
+// Case- and accent-insensitive ordering for Portuguese category names.
+String categorySortName(String name) {
+  var result = name.trim().toLowerCase();
+  const accents = {
+    'á': 'a', 'à': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a',
+    'é': 'e', 'è': 'e', 'ê': 'e', 'ë': 'e',
+    'í': 'i', 'ì': 'i', 'î': 'i', 'ï': 'i',
+    'ó': 'o', 'ò': 'o', 'ô': 'o', 'õ': 'o', 'ö': 'o',
+    'ú': 'u', 'ù': 'u', 'û': 'u', 'ü': 'u', 'ç': 'c',
+  };
+  for (final entry in accents.entries) {
+    result = result.replaceAll(entry.key, entry.value);
+  }
+  return result.replaceAll(RegExp(r'[\u0300-\u036f]'), '');
+}
+
+// Compare JSON-compatible data without serializing images or unchanged records.
+bool sameJsonValue(dynamic a, dynamic b) {
+  if (identical(a, b)) return true;
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!sameJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final key in a.keys) {
+      if (!b.containsKey(key) || !sameJsonValue(a[key], b[key])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
+Map<String, dynamic> categoryContent(Map<String, dynamic> category) =>
+    Map<String, dynamic>.from(category)..remove('alteradoEm');
 const builtinIcons = [Icons.movie_outlined, Icons.tv_outlined, Icons.menu_book_outlined, Icons.sports_esports_outlined, Icons.language_outlined];
 IconData categoryIcon(String category) => categories.contains(category) ? builtinIcons[categories.indexOf(category)] : Icons.category_outlined;
 const categoryIconChoices = <String, IconData>{
@@ -295,9 +339,11 @@ class Store {
 class VisualSettings {
   static final font = ValueNotifier<double>(1.0);
   static double cover = 1.0;
+  static String categoryOrder = 'recent';
   static Future<File> get file => Profiles.local('visual_${Profiles.active?['id'] ?? 'local'}.json');
   static Future<void> load() async {
     double nextFont = 1.0, nextCover = 1.0;
+    var nextOrder = 'recent';
     try {
       final f = await file;
       if (await f.exists()) {
@@ -305,18 +351,23 @@ class VisualSettings {
         if (data is Map) {
           final c = data['cover'];
           final t = data['font'];
+          final order = data['categoryOrder'];
+          if (order is String && categoryOrderLabels.containsKey(order)) nextOrder = order;
           if (c is num && [0.8, 1.0, 1.25].contains(c.toDouble())) nextCover = c.toDouble();
           if (t is num && t.isFinite) nextFont = t.toDouble().clamp(0.85, 1.2).toDouble();
         }
       }
     } catch (_) { /* Preferências inválidas: usar padrão. */ }
     cover = nextCover;
+    categoryOrder = nextOrder;
     font.value = nextFont;
   }
-  static Future<void> save(double c, double t) async {
+  static Future<void> save(double c, double t, {String? order}) async {
+    final nextOrder = order ?? categoryOrder;
     final f = await file;
-    await f.writeAsString(jsonEncode({'cover': c, 'font': t}), flush: true);
+    await f.writeAsString(jsonEncode({'cover': c, 'font': t, 'categoryOrder': nextOrder}), flush: true);
     cover = c;
+    categoryOrder = nextOrder;
     font.value = t;
   }
 }
@@ -1109,11 +1160,122 @@ class _HomeState extends State<Home> {
     catch (e) { if (mounted) {setState(() => loading = false); _message('Erro ao carregar: $e');} }
   }
   void _message(String text) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text))); }
+  // Generate a category timestamp only when its definition or records change.
+  // Keep the stored manual order independent of the current display order.
+  List<Map<String, dynamic>> stampCategoryChanges(List<Map<String, dynamic>> next, List<Map<String, dynamic>> nextCats) {
+    Map<String, List<Map<String, dynamic>>> byCategory(List<Map<String, dynamic>> records) {
+      final grouped = <String, List<Map<String, dynamic>>>{};
+      for (final r in records) {
+        grouped.putIfAbsent('${r['categoria']}', () => []).add(r);
+      }
+      return grouped;
+    }
+    final previousRecords = byCategory(items);
+    final nextRecords = byCategory(next);
+    final previous = {for (final c in categoryDefs) '${c['id']}': c};
+    final now = DateTime.now().toUtc().toIso8601String();
+    return nextCats.map((c) {
+      final id = '${c['id']}';
+      final old = previous[id];
+      final oldTimestamp = old?['alteradoEm'];
+      final changed = old == null ||
+          !sameJsonValue(categoryContent(old), categoryContent(c)) ||
+          !sameJsonValue(previousRecords[id] ?? [], nextRecords[id] ?? []);
+      final copy = {...c}..remove('alteradoEm');
+      if (changed) {
+        copy['alteradoEm'] = now;
+      } else if (oldTimestamp != null) {
+        // CategoryManager can have a snapshot predating the last save.
+        copy['alteradoEm'] = oldTimestamp;
+      }
+      return copy;
+    }).toList();
+  }
+
+  List<Map<String, dynamic>> orderedCategories() {
+    final result = categoryDefs.where((c) => c['oculta'] != true).toList();
+    final order = VisualSettings.categoryOrder;
+    if (order == 'manual') return result;
+    final position = {for (var i = 0; i < result.length; i++) '${result[i]['id']}': i};
+    final counts = <String, int>{};
+    final dates = <String, DateTime>{};
+    final epoch = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    for (final item in items) {
+      final id = '${item['categoria']}';
+      counts.update(id, (n) => n + 1, ifAbsent: () => 1);
+      final created = creationDate(item);
+      if (created.isAfter(dates[id] ?? epoch)) {
+        dates[id] = created;
+      }
+    }
+    DateTime modified(Map<String, dynamic> c) {
+      final saved = DateTime.tryParse('${c['alteradoEm'] ?? ''}');
+      if (saved != null) return saved;
+      // Old backups have no modification timestamp: use creation information.
+      final id = '${c['id']}';
+      final micros = id.startsWith('custom_') ? int.tryParse(id.substring(7)) : null;
+      final categoryCreated = micros != null && micros > 0 && micros < 8640000000000000000
+          ? DateTime.fromMicrosecondsSinceEpoch(micros, isUtc: true) : epoch;
+      final recordCreated = dates[id] ?? epoch;
+      return categoryCreated.isAfter(recordCreated) ? categoryCreated : recordCreated;
+    }
+    int alphabetical(Map<String, dynamic> a, Map<String, dynamic> b) =>
+        categorySortName('${a['nome']}').compareTo(categorySortName('${b['nome']}'));
+    result.sort((a, b) {
+      int comparison;
+      if (order == 'count') {
+        comparison = (counts['${b['id']}'] ?? 0).compareTo(counts['${a['id']}'] ?? 0);
+        if (comparison == 0) {
+          comparison = alphabetical(a, b);
+        }
+      } else if (order == 'alphabetical') {
+        comparison = alphabetical(a, b);
+      } else {
+        comparison = modified(b).compareTo(modified(a));
+      }
+      // Dart sort is not stable. Use the saved manual order for equal keys.
+      return comparison != 0 ? comparison : position['${a['id']}']!.compareTo(position['${b['id']}']!);
+    });
+    return result;
+  }
+
+  Future<void> changeCategoryOrder(String order) async {
+    if (loading || saving || !categoryOrderLabels.containsKey(order) || order == VisualSettings.categoryOrder) return;
+    setState(() => saving = true);
+    try {
+      await VisualSettings.save(VisualSettings.cover, VisualSettings.font.value, order: order);
+    } catch (e) {
+      _message('Falha ao salvar ordenação: $e');
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  Widget categoryOrderControl() => Wrap(
+    spacing: 8,
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      const Icon(Icons.sort, color: red),
+      const Text('Ordenar categorias:'),
+      DropdownButton<String>(
+        value: VisualSettings.categoryOrder,
+        items: [for (final entry in categoryOrderLabels.entries)
+          DropdownMenuItem(value: entry.key, child: Text(entry.value))],
+        onChanged: loading || saving ? null : (value) {
+          if (value != null) changeCategoryOrder(value);
+        },
+      ),
+    ],
+  );
+
   Future<void> _persist(List<Map<String, dynamic>> next, [List<Map<String, dynamic>>? nextCats]) async {
     if (loading || saving) return;
     setState(() => saving = true);
-    try { await Store.save(next, nextCats ?? categoryDefs); if (mounted) setState(() { items = next; if (nextCats != null) categoryDefs = nextCats; }); }
-    catch (e) { _message('Não foi possível salvar: $e'); }
+    try {
+      final stamped = stampCategoryChanges(next, nextCats ?? categoryDefs);
+      await Store.save(next, stamped);
+      if (mounted) setState(() { items = next; categoryDefs = stamped; });
+    } catch (e) { _message('Não foi possível salvar: $e'); }
     finally { if (mounted) setState(() => saving = false); }
   }
   Future<void> _edit(String category, [Map<String, dynamic>? existing]) async {
@@ -1310,9 +1472,11 @@ class _HomeState extends State<Home> {
       }
       setState(() => saving = true);
       try {
-        await Store.save(next, nextCats);
+        // Replacing restores the backup's dates; merging counts as a local change.
+        final stamped = mode == 'merge' ? stampCategoryChanges(next, nextCats) : nextCats;
+        await Store.save(next, stamped);
         if (!mounted) return;
-        setState(() {items = next; categoryDefs = nextCats; stopSelection(); selectedCategory = null; selectedGroup = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();});
+        setState(() {items = next; categoryDefs = stamped; stopSelection(); selectedCategory = null; selectedGroup = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();});
         _message(mode == 'merge' ? 'Mesclagem concluída: $added acrescentado(s), $skipped idêntico(s) ignorado(s).' : 'Coleção importada.');
       } finally { if (mounted) setState(() => saving = false); }
     } catch (e) { _message('Falha ao importar: $e'); }
@@ -1365,6 +1529,7 @@ class _HomeState extends State<Home> {
   Future<void> _manageCategories() async {
     await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => CategoryManager(
       definitions: categoryDefs, items: items,
+      onManualOrder: () => changeCategoryOrder('manual'),
       onSave: (cats, records) async {
         await _persist(
           records.map((r) => Map<String, dynamic>.from(jsonDecode(jsonEncode(r)) as Map)).toList(),
@@ -1381,7 +1546,7 @@ class _HomeState extends State<Home> {
     )));
   }
   @override Widget build(BuildContext context) {
-    final visibleCategories = categoryDefs.where((c) => c['oculta'] != true && items.any((i) => i['categoria'] == c['id'])).map((e) => e['id'].toString()).toList();
+    final visibleCategories = orderedCategories().where((c) => items.any((i) => i['categoria'] == c['id'])).map((e) => e['id'].toString()).toList();
     return Scaffold(appBar: AppBar(title: const Row(mainAxisSize: MainAxisSize.min, children: [Text('Ω', style: TextStyle(color: red, fontSize: 32, fontWeight: FontWeight.bold)), SizedBox(width: 10), Text('OmegaCollection')])),
       drawer: Drawer(child: SafeArea(child: ListView(children: [ListTile(leading: Profiles.active == null ? null : ProfileAvatar(photo: Profiles.active?['photoBase64'] as String?), title: const Text('OmegaCollection'), subtitle: Text(Profiles.active == null ? 'Sua coleção. Seu universo.' : 'Perfil: ${Profiles.active!["name"]}')),
         ListTile(leading: const Icon(Icons.people_outline, color: red), title: const Text('Gerenciar perfis'), onTap: loading || saving ? null : () { Navigator.pop(context); VisualSettings.font.value = 1.0; widget.onProfiles(); }),
@@ -1409,7 +1574,7 @@ class _HomeState extends State<Home> {
         FloatingActionButton.extended(heroTag: 'new_record', backgroundColor: red, foregroundColor: Colors.white, icon: const Icon(Icons.add), label: const Text('Novo registro'), onPressed: () async {
         if (selectedCategory != null && selectedGroup != null) { await _edit(selectedCategory!); return; }
         final category = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [const ListTile(title: Text('Escolha a categoria')),
-          for (final c in categoryDefs.where((e) => e['oculta'] != true)) ListTile(leading: Icon(chosenCategoryIcon(c), color: chosenCategoryColor(c)), title: Text(c['nome'].toString()), onTap: () => Navigator.pop(ctx, c['id']))])));
+          for (final c in orderedCategories()) ListTile(leading: Icon(chosenCategoryIcon(c), color: chosenCategoryColor(c)), title: Text(c['nome'].toString()), onTap: () => Navigator.pop(ctx, c['id']))])));
         if (category != null) _edit(category);
       }),
       ]),
@@ -1429,6 +1594,8 @@ class _HomeState extends State<Home> {
         if (selectedCategory != null) categoryStatistics(),
         const SizedBox(height: 18),
         if (selectedCategory == null && search.trim().isEmpty && !favoritesOnly) ...[
+          categoryOrderControl(),
+          const SizedBox(height: 8),
           if (visibleCategories.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 64), child: Center(child: Text('Nenhuma categoria com registros visíveis.\nToque em Novo registro ou gerencie suas categorias.', textAlign: TextAlign.center))),
           LayoutBuilder(
             builder: (context, constraints) => GridView(
@@ -2221,7 +2388,8 @@ class CategoryManager extends StatefulWidget {
   final List<Map<String, dynamic>> definitions;
   final List<Map<String, dynamic>> items;
   final Future<void> Function(List<Map<String, dynamic>>, List<Map<String, dynamic>>) onSave;
-  const CategoryManager({super.key, required this.definitions, required this.items, required this.onSave});
+  final Future<void> Function() onManualOrder;
+  const CategoryManager({super.key, required this.definitions, required this.items, required this.onSave, required this.onManualOrder});
   @override State<CategoryManager> createState() => _CategoryManagerState();
 }
 
@@ -2231,7 +2399,7 @@ class _CategoryManagerState extends State<CategoryManager> {
   @override void initState() {
     super.initState();
     defs = widget.definitions.map((e) => jsonDecode(jsonEncode(e)) as Map<String, dynamic>).toList();
-    records = widget.items.map((e) => Map<String, dynamic>.from(e)).toList();
+    records = widget.items.map((e) => Map<String, dynamic>.from(jsonDecode(jsonEncode(e)) as Map)).toList();
   }
   Future<void> commit() async {
     await widget.onSave(defs, records);
@@ -2264,6 +2432,7 @@ class _CategoryManagerState extends State<CategoryManager> {
     final byId = {for (final c in defs) '${c['id']}': c};
     defs = [for (final id in order) byId[id]!];
     await commit();
+    if (mounted) await widget.onManualOrder();
   }
   Future<void> reorderFields(Map<String, dynamic> category) async {
     final order = await chooseOrder('Reordenar campos', orderedFieldLabels(category));
