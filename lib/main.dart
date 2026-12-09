@@ -175,6 +175,38 @@ Map<String, String> orderedFieldLabels(Map<String, dynamic> category) {
   return {for (final key in order) if (labels.containsKey(key)) key: labels[key]!};
 }
 
+// Group metadata belongs to the category; records retain the original schema.
+List<Map<String, dynamic>> categoryGroups(Map<String, dynamic> category) {
+  final raw = category['grupos'];
+  if (raw is! List) return [];
+  return raw.whereType<Map>().where((g) => g['id'] is String && g['nome'] is String)
+      .map((g) => <String, dynamic>{'icone': 'folder', ...Map<String, dynamic>.from(g)}).toList();
+}
+Map<String, dynamic> categoryWithGroups(Map<String, dynamic> category, List<Map<String, dynamic>> groups) {
+  final copy = {...category}..remove('grupos');
+  if (groups.isNotEmpty) copy['grupos'] = groups;
+  return copy;
+}
+String? recordGroup(Map<String, dynamic> record) {
+  final value = record['grupoId'];
+  return value is String && value.isNotEmpty ? value : null;
+}
+Map<String, dynamic> withGroup(Map<String, dynamic> record, String? group) {
+  final copy = {...record}..remove('grupoId');
+  if (group != null && group.isNotEmpty) copy['grupoId'] = group;
+  return copy;
+}
+List<Map<String, dynamic>> reconcileGroups(List<Map<String, dynamic>> records, String category, List<Map<String, dynamic>> groups) {
+  final ids = groups.map((g) => g['id']).toSet();
+  return records.map((r) => r['categoria'] == category && !ids.contains(recordGroup(r)) ? withGroup(r, null) : r).toList();
+}
+String groupLabel(Map<String, dynamic> category, String? group) {
+  for (final g in categoryGroups(category)) {
+    if (g['id'] == group) return '${g['nome']}';
+  }
+  return 'Sem grupo';
+}
+
 int ratingValue(dynamic value) {
   final n = int.tryParse('$value') ?? 0;
   return n >= 1 && n <= 5 ? n : 0;
@@ -218,6 +250,24 @@ class Store {
       if (e is! Map || !names.contains(e['categoria'])) throw const FormatException('Registro inválido no backup.');
       return Map<String, dynamic>.from(e);
     }).toList();
+    for (final c in categoryList) {
+      final groups = categoryGroups(c);
+      final raw = c['grupos'];
+      if (raw != null && (raw is! List || raw.length != groups.length ||
+          groups.any((g) => (g['id'] as String).isEmpty || (g['nome'] as String).trim().isEmpty ||
+              ['sem grupo', 'todos'].contains((g['nome'] as String).trim().toLowerCase())) ||
+          groups.map((g) => (g['nome'] as String).trim().toLowerCase()).toSet().length != groups.length ||
+          groups.map((g) => g['id']).toSet().length != groups.length)) {
+        throw const FormatException('Grupos inválidos no backup.');
+      }
+      if (c['estatisticas'] != null && c['estatisticas'] is! Map) {
+        throw const FormatException('Configuração de estatísticas inválida.');
+      }
+      final valid = groups.map((g) => g['id']).toSet();
+      for (final record in items.where((r) => r['categoria'] == c['id'])) {
+        if (!valid.contains(recordGroup(record))) record.remove('grupoId');
+      }
+    }
     return {'version': 2, 'items': items, 'categorias': categoryList};
   }
   static String encode(List<Map<String, dynamic>> items, List<Map<String, dynamic>> cats) =>
@@ -495,6 +545,64 @@ class _HomeState extends State<Home> {
   bool saving = false;
   String search = '';
   String? selectedCategory;
+  // null = all records; empty string = ungrouped; otherwise a group ID.
+  String? selectedGroup;
+  Map<String, dynamic> get currentCategory => categoryDefs.firstWhere((c) => c['id'] == selectedCategory);
+  bool inSelectedGroup(Map<String, dynamic> record) =>
+      selectedGroup == null || (recordGroup(record) ?? '') == selectedGroup;
+  void openGroup(String? group) {
+    setState(() { selectedGroup = group; stopSelection(); });
+  }
+  Future<void> manageGroups() async {
+    final category = selectedCategory;
+    if (category == null || saving) return;
+    final groups = await showGroupManager(context, currentCategory, items);
+    if (groups == null || !mounted) return;
+    await _persist(reconcileGroups(items, category, groups),
+        categoryDefs.map((c) => c['id'] == category ? categoryWithGroups(c, groups) : c).toList());
+    if (mounted && selectedGroup != null && (categoryGroups(currentCategory).isEmpty ||
+        (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) openGroup(null);
+  }
+  Future<void> moveRecords(String category, Set<String> ids) async {
+    final def = categoryDefs.firstWhere((c) => c['id'] == category);
+    final groups = categoryGroups(def);
+    if (groups.isEmpty) return;
+    final destination = await showDialog<String>(context: context, builder: (ctx) => SimpleDialog(
+      title: Text('Mover ${ids.length} registro(s) para'),
+      children: [
+        SimpleDialogOption(onPressed: () => Navigator.pop(ctx, ''), child: const Text('Sem grupo')),
+        for (final g in groups) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, g['id']), child: Text('${g['nome']}')),
+      ],
+    ));
+    if (destination == null || !mounted || saving) return;
+    await _persist(items.map((r) => r['categoria'] == category && ids.contains('${r['id']}') ? withGroup(r, destination) : r).toList());
+    if (mounted) setState(stopSelection);
+  }
+  Widget groupControls() {
+    final groups = categoryGroups(currentCategory);
+    final records = items.where((r) => r['categoria'] == selectedCategory);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        OutlinedButton.icon(onPressed: saving ? null : manageGroups, icon: const Icon(Icons.create_new_folder_outlined), label: const Text('Gerenciar grupos')),
+        if (groups.isNotEmpty) ...[
+          ChoiceChip(label: Text('Todos (${records.length})'), selected: selectedGroup == null, onSelected: (_) => openGroup(null)),
+          ChoiceChip(label: Text('Sem grupo (${records.where((r) => recordGroup(r) == null).length})'), selected: selectedGroup == '', onSelected: (_) => openGroup('')),
+        ],
+      ]),
+      if (groups.isNotEmpty) Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: LayoutBuilder(builder: (_, constraints) => Wrap(spacing: 8, runSpacing: 8, children: [
+        for (final group in groups) SizedBox(width: min(190.0, constraints.maxWidth), child: Card(
+          color: selectedGroup == group['id'] ? red.withAlpha(65) : null,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(onTap: () => openGroup('${group['id']}'), child: Padding(padding: const EdgeInsets.all(10), child: Column(children: [
+            SizedBox(height: 65, child: CategoryCover(category: group)),
+            const SizedBox(height: 6),
+            Text('${group['nome']}', maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center),
+            Text('${records.where((r) => recordGroup(r) == group['id']).length} registros', style: const TextStyle(color: silver)),
+          ]))),
+        )),
+      ]))),
+    ]);
+  }
   bool favoritesOnly = false;
   final Map<String, String> sortBy = {};
   final Map<String, bool> descending = {};
@@ -526,6 +634,7 @@ class _HomeState extends State<Home> {
     final activeFilters = filters[scope] ?? {};
     final result = items.where((item) =>
       (selectedCategory == null ? categoryDefs.any((c) => c['id'] == item['categoria'] && c['oculta'] != true) : item['categoria'] == selectedCategory) &&
+      (selectedCategory == null || inSelectedGroup(item)) &&
       (!favoritesOnly || item['favorito'] == true) && matchesRecord(item) &&
       activeFilters.entries.every((e) => filterText(fieldValue(item, e.key)).toLowerCase().contains(e.value.toLowerCase()))).toList();
     final order = sortBy[scope] ?? 'original';
@@ -594,6 +703,10 @@ class _HomeState extends State<Home> {
     if (saving) return;
     final ids = displayedRecords.map((e) => '${e['id']}').where(selectedIds.contains).toSet();
     if (ids.isEmpty) return;
+    if (action == 'move' && selectedCategory != null) {
+      await moveRecords(selectedCategory!, ids);
+      return;
+    }
     if (action == 'delete') {
       final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(title: Text('Excluir ${ids.length} registros?'), content: const Text('Esta ação não pode ser desfeita.'), actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir'))]));
       if (ok != true || !mounted) return;
@@ -621,57 +734,208 @@ class _HomeState extends State<Home> {
       Text('$count selecionados'),
       TextButton(onPressed: saving ? null : () => setState(() => selectedIds.addAll(visible)), child: const Text('Selecionar todos')),
       TextButton(onPressed: saving ? null : () => setState(() { for (final id in visible) { if (!selectedIds.add(id)) selectedIds.remove(id); } }), child: const Text('Inverter seleção')),
-      PopupMenuButton<String>(enabled: count > 0 && !saving, onSelected: bulkAction, itemBuilder: (_) => const [PopupMenuItem(value: 'favorite', child: Text('Marcar favoritos')), PopupMenuItem(value: 'unfavorite', child: Text('Desmarcar favoritos')), PopupMenuItem(value: 'duplicate', child: Text('Duplicar selecionados')), PopupMenuItem(value: 'delete', child: Text('Excluir selecionados'))], child: const Padding(padding: EdgeInsets.all(8), child: Text('Ações em massa'))),
+      PopupMenuButton<String>(enabled: count > 0 && !saving, onSelected: bulkAction, itemBuilder: (_) => [const PopupMenuItem(value: 'favorite', child: Text('Marcar favoritos')), const PopupMenuItem(value: 'unfavorite', child: Text('Desmarcar favoritos')), const PopupMenuItem(value: 'duplicate', child: Text('Duplicar selecionados')), if (selectedCategory != null && categoryGroups(currentCategory).isNotEmpty) const PopupMenuItem(value: 'move', child: Text('Mover para grupo')), const PopupMenuItem(value: 'delete', child: Text('Excluir selecionados'))], child: const Padding(padding: EdgeInsets.all(8), child: Text('Ações em massa'))),
       TextButton(onPressed: saving ? null : () => setState(stopSelection), child: const Text('Cancelar')),
     ]);
   }
+  Map<String, String> statisticTypes(Map<String, dynamic> def) {
+    final id = '${def['id']}';
+    return {
+      if (id == 'Sites') 'site': 'Link' else 'nome': 'Texto',
+      for (final e in standardFields(id).entries)
+        if (fieldVisible(def, e.key)) e.key: (const {
+          'ano': 'Número', 'preco': 'Dinheiro', 'avaliacao': 'Avaliação',
+          'formato': 'Seleção', 'situacao': 'Seleção', 'temporadas': 'Tabela',
+          'capaBase64': 'Imagem',
+        })[e.key] ?? 'Texto',
+      for (final f in def['campos'] as List) 'custom:${f['id']}': '${f['tipo']}',
+    };
+  }
+  List<String> availableMetrics(String type) => [
+    'filled',
+    if (['Número', 'Dinheiro'].contains(type)) ...['sum', 'average', 'min', 'max'],
+    if (type == 'Avaliação') ...['average', 'min', 'max', 'distribution'],
+    if (['Seleção', 'Seleção múltipla', 'Sim/Não', 'Caixa de seleção', 'Texto', 'Cor'].contains(type)) 'distribution',
+  ];
+  static const metricLabels = <String, String>{
+    'filled': 'Preenchidos', 'sum': 'Soma', 'average': 'Média', 'min': 'Menor valor',
+    'max': 'Maior valor', 'distribution': 'Distribuição por valor',
+  };
+  Map<String, dynamic> statisticsConfig(Map<String, dynamic> def) {
+    final raw = def['estatisticas'];
+    if (raw is Map) return Map<String, dynamic>.from(raw);
+    return {
+      'quantidade': true, 'favoritos': false, 'graficos': true,
+      'campos': {
+        for (final f in statisticTypes(def).entries)
+          if (f.value == 'Dinheiro') f.key: ['filled', 'sum', 'average', 'min', 'max'],
+      },
+    };
+  }
+  Future<void> configureStatistics() async {
+    final category = selectedCategory;
+    if (category == null || saving) return;
+    final def = currentCategory;
+    final labels = orderedFieldLabels(def);
+    final types = statisticTypes(def);
+    final config = statisticsConfig(def);
+    final raw = config['campos'];
+    final choices = <String, Set<String>>{
+      for (final f in types.entries) f.key: raw is Map && raw[f.key] is List ?
+        (raw[f.key] as List).whereType<String>().where(availableMetrics(f.value).contains).toSet() : <String>{},
+    };
+    bool count = config['quantidade'] != false, favorites = config['favoritos'] == true, charts = config['graficos'] != false;
+    final result = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) => StatefulBuilder(
+      builder: (ctx, update) => AlertDialog(
+        title: const Text('Configurar estatísticas'),
+        content: SizedBox(width: 480, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('As escolhas valem para a categoria e seus grupos. Cada campo oferece operações compatíveis com seu tipo.'),
+          CheckboxListTile(title: const Text('Quantidade de registros'), value: count, onChanged: (v) => update(() => count = v == true)),
+          CheckboxListTile(title: const Text('Favoritos'), value: favorites, onChanged: (v) => update(() => favorites = v == true)),
+          CheckboxListTile(title: const Text('Exibir gráficos de barras'), value: charts, onChanged: (v) => update(() => charts = v == true)),
+          for (final f in types.entries) ExpansionTile(
+            title: Text(labels[f.key] ?? f.key), subtitle: Text('${f.value} · ${choices[f.key]!.length} selecionado(s)'),
+            children: [for (final metric in availableMetrics(f.value)) CheckboxListTile(
+              title: Text(metricLabels[metric]!), value: choices[f.key]!.contains(metric),
+              onChanged: (v) => update(() { if (v == true) {choices[f.key]!.add(metric);} else {choices[f.key]!.remove(metric);} }),
+            )],
+          )
+        ]))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          TextButton(onPressed: () => Navigator.pop(ctx, <String, dynamic>{}), child: const Text('Restaurar padrão')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, <String, dynamic>{
+            'quantidade': count, 'favoritos': favorites, 'graficos': charts,
+            'campos': {for (final e in choices.entries) if (e.value.isNotEmpty) e.key: e.value.toList()},
+          }), child: const Text('Salvar')),
+        ],
+      )));
+    if (result == null || !mounted) return;
+    await _persist(items, categoryDefs.map((c) {
+      if (c['id'] != category) return c;
+      final updated = {...c};
+      if (result.isEmpty) { updated.remove('estatisticas'); }
+      else { updated['estatisticas'] = result; }
+      return updated;
+    }).toList());
+  }
+  bool statisticFilled(dynamic value, String type) {
+    if (type == 'Avaliação') return ratingValue(value) > 0;
+    if (value is List) return value.isNotEmpty;
+    if (type == 'Tabela' && value is Map) return tableFilled(value);
+    return value != null && '$value'.trim().isNotEmpty;
+  }
+  String statNumber(num n) => !n.isFinite ? '—' : n == n.roundToDouble() ? n.toStringAsFixed(0) : n.toStringAsFixed(2).replaceAll('.', ',');
+  Widget statisticBars(String title, Map<String, num> values, bool charts, {String currency = ''}) {
+    final positiveMax = values.values.where((v) => v.isFinite).fold<num>(0, (a, b) => max(a, b.abs()));
+    final entries = values.entries.toList();
+    return Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 8), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+      for (final e in entries) Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Column(children: [
+        Row(children: [Expanded(child: Text(e.key)), Text(currency.isEmpty ? statNumber(e.value) : '$currency ${e.value.toStringAsFixed(2).replaceAll('.', ',')}')]),
+        if (charts) LinearProgressIndicator(value: positiveMax == 0 || !e.value.isFinite ? 0.0 : (e.value.abs() / positiveMax).clamp(0.0, 1.0).toDouble(), color: red),
+      ])),
+    ]));
+  }
   Widget categoryStatistics() {
     final category = selectedCategory!;
-    final def = categoryDefs.firstWhere((c) => c['id'] == category);
-    final records = items.where((e) => e['categoria'] == category).toList();
-    final fields = <String, String>{if (category == 'Jogos' && fieldVisible(def, 'preco')) 'preco': 'Preço pago', for (final f in def['campos'] as List) if (f['tipo'] == 'Dinheiro') 'custom:${f['id']}': '${f['nome']}'};
+    final def = currentCategory;
+    final records = items.where((e) => e['categoria'] == category && inSelectedGroup(e)).toList();
+    final config = statisticsConfig(def);
+    final types = statisticTypes(def);
+    final labels = orderedFieldLabels(def);
+    final groupDefs = categoryGroups(def);
+    final charts = config['graficos'] != false;
+    final metrics = config['campos'];
     final totals = <Widget>[];
-    for (final field in fields.entries) {
-      final groups = <String, List<double>>{};
-      for (final record in records) {
-        final raw = '${fieldValue(record, field.key) ?? ''}'.trim();
-        if (raw.isEmpty) continue;
+    if (config['quantidade'] != false) totals.add(ListTile(title: const Text('Quantidade de registros'), trailing: Text('${records.length}')));
+    if (config['favoritos'] == true) totals.add(ListTile(title: const Text('Favoritos'), trailing: Text('${records.where((r) => r['favorito'] == true).length}')));
+    if (selectedGroup == null && groupDefs.isNotEmpty && config['quantidade'] != false) {
+      totals.add(statisticBars('Registros por grupo', {
+        for (final g in groupDefs) '${g['nome']}': records.where((r) => recordGroup(r) == g['id']).length,
+        'Sem grupo': records.where((r) => recordGroup(r) == null).length,
+      }, charts));
+    }
+    for (final f in types.entries) {
+      if (metrics is! Map || metrics[f.key] is! List) continue;
+      final ops = (metrics[f.key] as List).whereType<String>().where(availableMetrics(f.value).contains).toSet();
+      if (ops.isEmpty) continue;
+      final label = labels[f.key] ?? f.key;
+      final filled = records.where((r) => statisticFilled(fieldValue(r, f.key), f.value)).toList();
+      if (ops.contains('filled') && (filled.isNotEmpty || def['estatisticas'] is Map)) totals.add(ListTile(title: Text('$label · Preenchidos'), trailing: Text('${filled.length} / ${records.length}')));
+      if (ops.contains('distribution')) {
+        final counts = <String, num>{};
+        for (final r in filled) {
+          final value = fieldValue(r, f.key);
+          final parts = value is List ? value.map(filterText).toSet() : {filterText(value)};
+          for (final v in parts.where((v) => v.trim().isNotEmpty)) {
+            counts.update(v, (n) => n + 1, ifAbsent: () => 1);
+          }
+        }
+        final sorted = counts.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+        if (sorted.isNotEmpty) totals.add(statisticBars('$label · Distribuição', Map.fromEntries(sorted), charts));
+      }
+      if (!ops.any((o) => ['sum', 'average', 'min', 'max'].contains(o))) continue;
+      final byCurrency = <String, List<double>>{};
+      final byGroup = <String, Map<String, num>>{};
+      for (final r in filled) {
+        final raw = '${fieldValue(r, f.key)}'.trim();
         final parts = raw.split(RegExp(r'\s+'));
-        final currency = parts.length > 1 ? parts.first : 'R\$';
+        final currency = f.value == 'Dinheiro' ? (parts.length > 1 ? parts.first : 'R\$') : '';
         final value = double.tryParse(parts.last.replaceAll(',', '.'));
         if (value == null || !value.isFinite) continue;
-        groups.putIfAbsent(currency, () => []).add(value);
+        byCurrency.putIfAbsent(currency, () => []).add(value);
+        final group = groupLabel(def, recordGroup(r));
+        byGroup.putIfAbsent(currency, () => {}).update(group, (n) => n + value, ifAbsent: () => value);
       }
-      for (final group in groups.entries) {
-        final values = group.value;
+      for (final e in byCurrency.entries) {
+        final values = e.value;
         final sum = values.fold<double>(0, (a, b) => a + b);
-        String fmt(double v) => '${group.key} ${v.toStringAsFixed(2).replaceAll('.', ',')}';
-        totals.add(ListTile(title: Text('${field.value} · ${group.key}'), subtitle: Text('${values.length} registros com valor\nMédia: ${fmt(sum / values.length)} · Menor: ${fmt(values.reduce((a,b) => a < b ? a : b))} · Maior: ${fmt(values.reduce((a,b) => a > b ? a : b))}'), trailing: Text(fmt(sum))));
+        String fmt(num n) => e.key.isEmpty ? statNumber(n) : '${e.key} ${n.toStringAsFixed(2).replaceAll('.', ',')}';
+        totals.add(ListTile(title: Text('$label${e.key.isEmpty ? '' : ' · ${e.key}'}'), subtitle: Text([
+          if (ops.contains('sum')) 'Soma: ${fmt(sum)}',
+          if (ops.contains('average')) 'Média: ${fmt(sum / values.length)}',
+          if (ops.contains('min')) 'Menor valor: ${fmt(values.reduce((a, b) => a < b ? a : b))}',
+          if (ops.contains('max')) 'Maior valor: ${fmt(values.reduce((a, b) => a > b ? a : b))}',
+        ].join('\n'))));
+        if (charts && selectedGroup == null && groupDefs.isNotEmpty && ops.contains('sum')) {
+          totals.add(statisticBars('$label · Soma por grupo', byGroup[e.key]!, true, currency: e.key));
+        }
       }
     }
-    return Card(child: ExpansionTile(title: const Text('Estatísticas da categoria'), subtitle: Text('${records.length} registros'), children: totals.isEmpty ? [ListTile(title: Text('Quantidade de registros: ${records.length}'))] : totals));
+    final title = selectedGroup == null ? 'Estatísticas da categoria' : 'Estatísticas: ${groupLabel(def, selectedGroup)}';
+    return Card(child: ExpansionTile(key: ValueKey('stats:$category:$selectedGroup'),
+      title: Text(title), subtitle: config['quantidade'] != false ? Text('${records.length} registros') : null,
+      children: [
+        Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: saving ? null : configureStatistics, icon: const Icon(Icons.settings), label: const Text('Configurar estatísticas'))),
+        if (totals.isEmpty) const ListTile(title: Text('Nenhuma estatística disponível.')),
+        ...totals,
+      ]));
   }
   Widget recordsView() {
     final records = displayedRecords;
     if (viewMode == 'galeria') {
       return LayoutBuilder(builder: (ctx, constraints) => GridView.builder(
         shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (constraints.maxWidth / (210 * VisualSettings.cover)).floor().clamp(1, 6).toInt(), mainAxisExtent: 130 + 150 * VisualSettings.cover + 40 * (VisualSettings.font.value - 1), crossAxisSpacing: 8, mainAxisSpacing: 8),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (constraints.maxWidth / (210 * VisualSettings.cover)).floor().clamp(1, 6).toInt(), mainAxisExtent: 130 + (selectedCategory != null && categoryGroups(currentCategory).isNotEmpty ? 25 : 0) + 150 * VisualSettings.cover + 40 * (VisualSettings.font.value - 1), crossAxisSpacing: 8, mainAxisSpacing: 8),
         itemCount: records.length, itemBuilder: (ctx, index) {
           final item = records[index];
           final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria']);
           return Card(child: InkWell(onTap: saving ? null : () => selecting ? selectRecord(item) : _edit('${item['categoria']}', item), child: Column(children: [
             const SizedBox(height: 8), CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 150 * VisualSettings.cover),
             Padding(padding: const EdgeInsets.all(6), child: Text(_title(item), maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center)),
+            if (recordGroup(item) != null) Text(groupLabel(def, recordGroup(item)), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: silver)),
             const Spacer(), recordActions(item),
           ])));
         }));
     }
     if (viewMode == 'planilha' && selectedCategory != null) {
       final fields = fieldOptions(selectedCategory!);
+      final showGroups = categoryGroups(currentCategory).isNotEmpty;
       return SingleChildScrollView(scrollDirection: Axis.horizontal, child: DataTable(
-        columns: [for (final label in fields.values) DataColumn(label: Text(label)), const DataColumn(label: Text('Ações'))],
+        columns: [if (showGroups) const DataColumn(label: Text('Grupo')), for (final label in fields.values) DataColumn(label: Text(label)), const DataColumn(label: Text('Ações'))],
         rows: [for (final item in records) DataRow(cells: [
+          if (showGroups) DataCell(Text(groupLabel(currentCategory, recordGroup(item)))),
           for (final key in fields.keys) DataCell(ConstrainedBox(constraints: const BoxConstraints(maxWidth: 220), child: Text(key == 'nome' ? _title(item) : filterText(fieldValue(item, key)), maxLines: 2, overflow: TextOverflow.ellipsis)), onTap: saving ? null : () => selecting ? selectRecord(item) : _edit('${item['categoria']}', item)),
           DataCell(recordActions(item)),
         ])],
@@ -701,9 +965,10 @@ class _HomeState extends State<Home> {
         PopupMenuButton<String>(enabled: !saving, onSelected: (choice) {
           if (choice == 'edit') _edit(category, item);
           if (choice == 'duplicate') duplicateRecord(item);
+          if (choice == 'move') moveRecords(category, {'${item['id']}'});
           if (choice == 'delete') _delete(item);
           if (choice == 'open') _openSite('${item['site']}');
-        }, itemBuilder: (_) => [const PopupMenuItem(value: 'edit', child: Text('Editar')), const PopupMenuItem(value: 'duplicate', child: Text('Duplicar registro')), if (site) const PopupMenuItem(value: 'open', child: Text('Abrir no navegador')), const PopupMenuItem(value: 'delete', child: Text('Excluir'))]),
+        }, itemBuilder: (_) => [const PopupMenuItem(value: 'edit', child: Text('Editar')), const PopupMenuItem(value: 'duplicate', child: Text('Duplicar registro')), if (categoryGroups(categoryDefs.firstWhere((c) => c['id'] == category)).isNotEmpty) const PopupMenuItem(value: 'move', child: Text('Mover para grupo')), if (site) const PopupMenuItem(value: 'open', child: Text('Abrir no navegador')), const PopupMenuItem(value: 'delete', child: Text('Excluir'))]),
       ]);
   }
   Widget recordCard(Map<String, dynamic> item) {
@@ -746,7 +1011,7 @@ class _HomeState extends State<Home> {
         if (groups.isEmpty) const ListTile(title: Text('Nenhum possível duplicado encontrado.')),
         for (final group in groups) Card(child: Column(children: [
           ListTile(title: Text(_title(group.first)), subtitle: Text('${categoryDefs.firstWhere((c) => c['id'] == group.first['categoria'])['nome']} · ${group.length} registros')),
-          for (final item in group) ListTile(leading: const Icon(Icons.description_outlined), title: Text(_title(item)), subtitle: Text(_subtitle(item), maxLines: 3, overflow: TextOverflow.ellipsis), trailing: const Icon(Icons.edit_outlined), onTap: () async {
+          for (final item in group) ListTile(leading: const Icon(Icons.description_outlined), title: Text(_title(item)), subtitle: Text([if (recordGroup(item) != null) groupLabel(categoryDefs.firstWhere((c) => c['id'] == item['categoria']), recordGroup(item)), _subtitle(item)].join(' · '), maxLines: 3, overflow: TextOverflow.ellipsis), trailing: const Icon(Icons.edit_outlined), onTap: () async {
             Navigator.pop(ctx);
             await _edit('${item['categoria']}', item);
           }),
@@ -850,7 +1115,7 @@ class _HomeState extends State<Home> {
     finally { if (mounted) setState(() => saving = false); }
   }
   Future<void> _edit(String category, [Map<String, dynamic>? existing]) async {
-    final updated = await Navigator.push<Map<String, dynamic>>(context, MaterialPageRoute(builder: (_) => Editor(category: category, existing: existing, definition: categoryDefs.firstWhere((e) => e['id'] == category))));
+    final updated = await Navigator.push<Map<String, dynamic>>(context, MaterialPageRoute(builder: (_) => Editor(category: category, existing: existing, definition: categoryDefs.firstWhere((e) => e['id'] == category), initialGroup: existing == null && selectedCategory == category ? selectedGroup : null)));
     if (updated == null) return;
     final next = [...items];
     if (existing == null) {next.add({...updated, 'criadoEm': DateTime.now().toUtc().toIso8601String(), 'favorito': false});} else {
@@ -938,10 +1203,13 @@ class _HomeState extends State<Home> {
         }
         final catMap = <String, String>{};
         final fieldMaps = <String, Map<String, String>>{};
+        final groupMaps = <String, Map<String, String>>{};
         for (final incoming in importedCats) {
           final oldId = '${incoming['id']}';
           final fields = <String, String>{};
           fieldMaps[oldId] = fields;
+          final groups = <String, String>{};
+          groupMaps[oldId] = groups;
           final candidates = nextCats.where((c) => c['id'] == oldId && (categories.contains(oldId) || c['nome'] == incoming['nome'])).toList();
           if (candidates.isEmpty && !categories.contains(oldId)) {
             candidates.addAll(nextCats.where((c) => !categories.contains('${c['id']}') && c['nome'] == incoming['nome']));
@@ -950,12 +1218,14 @@ class _HomeState extends State<Home> {
             final id = usedCats.add(oldId) ? oldId : fresh(usedCats, 'custom_');
             catMap[oldId] = id;
             nextCats.add({...incoming, 'id': id});
+            for (final g in categoryGroups(incoming)) { groups['${g['id']}'] = '${g['id']}'; }
             continue;
           }
           final target = candidates.first;
           catMap[oldId] = '${target['id']}';
           final targetFields = (target['campos'] as List).map((f) => Map<String, dynamic>.from(f as Map)).toList();
           final usedFields = targetFields.map((f) => '${f['id']}').toSet();
+          final targetFieldsBeforeMerge = Set<String>.from(usedFields);
           String signature(Map<String, dynamic> f) => mergeKey(Map<String, dynamic>.from(f)..remove('id'));
           for (final raw in incoming['campos'] as List) {
             final f = Map<String, dynamic>.from(raw as Map);
@@ -971,11 +1241,54 @@ class _HomeState extends State<Home> {
             }
           }
           target['campos'] = targetFields;
+          final targetGroups = categoryGroups(target);
+          final usedGroups = targetGroups.map((g) => '${g['id']}').toSet();
+          for (final group in categoryGroups(incoming)) {
+            final oldGroup = '${group['id']}';
+            final matches = targetGroups.where((g) => '${g['nome']}'.trim().toLowerCase() == '${group['nome']}'.trim().toLowerCase()).toList();
+            if (matches.isNotEmpty) {
+              groups[oldGroup] = '${matches.first['id']}';
+            } else {
+              final id = usedGroups.add(oldGroup) ? oldGroup : fresh(usedGroups, 'group_');
+              groups[oldGroup] = id;
+              targetGroups.add({...group, 'id': id});
+            }
+          }
+          if (targetGroups.isNotEmpty) target['grupos'] = targetGroups;
+          // Preserve explicit local settings; import missing field configurations
+          // with the same field-ID remapping used for record values.
+          final incomingStats = incoming['estatisticas'];
+          if (incomingStats is Map) {
+            final incomingFields = incomingStats['campos'];
+            final remapped = <String, dynamic>{};
+            if (incomingFields is Map) {
+              for (final e in incomingFields.entries) {
+                final key = '${e.key}';
+                final mapped = key.startsWith('custom:') ? 'custom:${fields[key.substring(7)] ?? key.substring(7)}' : key;
+                remapped[mapped] = e.value;
+              }
+            }
+            if (target['estatisticas'] is! Map) {
+              target['estatisticas'] = {...Map<String, dynamic>.from(incomingStats), 'campos': remapped};
+            } else {
+              final local = Map<String, dynamic>.from(target['estatisticas'] as Map);
+              final localFields = local['campos'];
+              final importedNewFields = <String, dynamic>{
+                for (final e in remapped.entries)
+                  if (e.key.startsWith('custom:') && !(localFields is Map && localFields.containsKey(e.key)) &&
+                      !targetFieldsBeforeMerge.contains(e.key.substring(7))) e.key: e.value,
+              };
+              if (importedNewFields.isNotEmpty) {
+                local['campos'] = {...importedNewFields, if (localFields is Map) ...Map<String, dynamic>.from(localFields)};
+                target['estatisticas'] = local;
+              }
+            }
+          }
         }
         final keys = next.map(recordMergeKey).toSet();
         for (final source in imported) {
           final oldCat = '${source['categoria']}';
-          final record = {...source, 'categoria': catMap[oldCat]!};
+          final record = withGroup({...source, 'categoria': catMap[oldCat]!}, groupMaps[oldCat]?[recordGroup(source)]);
           final values = source['personalizados'];
           if (values is Map) {
             final mapping = fieldMaps[oldCat]!;
@@ -992,7 +1305,7 @@ class _HomeState extends State<Home> {
       try {
         await Store.save(next, nextCats);
         if (!mounted) return;
-        setState(() {items = next; categoryDefs = nextCats; stopSelection(); selectedCategory = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();});
+        setState(() {items = next; categoryDefs = nextCats; stopSelection(); selectedCategory = null; selectedGroup = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();});
         _message(mode == 'merge' ? 'Mesclagem concluída: $added acrescentado(s), $skipped idêntico(s) ignorado(s).' : 'Coleção importada.');
       } finally { if (mounted) setState(() => saving = false); }
     } catch (e) { _message('Falha ao importar: $e'); }
@@ -1024,6 +1337,7 @@ class _HomeState extends State<Home> {
         items = [];
         categoryDefs = categories.map(defaultCategory).toList();
         selectedCategory = null;
+        selectedGroup = null;
         search = '';
         favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();
       });
@@ -1044,7 +1358,19 @@ class _HomeState extends State<Home> {
   Future<void> _manageCategories() async {
     await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => CategoryManager(
       definitions: categoryDefs, items: items,
-      onSave: (cats, records) async { await _persist(records, cats); if (selectedCategory != null && !cats.any((c) => c['id'] == selectedCategory)) setState(() => selectedCategory = null); },
+      onSave: (cats, records) async {
+        await _persist(
+          records.map((r) => Map<String, dynamic>.from(jsonDecode(jsonEncode(r)) as Map)).toList(),
+          cats.map((c) => Map<String, dynamic>.from(jsonDecode(jsonEncode(c)) as Map)).toList());
+        if (!mounted || selectedCategory == null) return;
+        setState(() {
+          if (!categoryDefs.any((c) => c['id'] == selectedCategory && c['oculta'] != true)) {
+            selectedCategory = null; selectedGroup = null; stopSelection();
+          } else if (selectedGroup != null && (categoryGroups(currentCategory).isEmpty || (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) {
+            selectedGroup = null; stopSelection();
+          }
+        });
+      },
     )));
   }
   @override Widget build(BuildContext context) {
@@ -1074,6 +1400,7 @@ class _HomeState extends State<Home> {
           onPressed: _manageCategories,
         ),
         FloatingActionButton.extended(heroTag: 'new_record', backgroundColor: red, foregroundColor: Colors.white, icon: const Icon(Icons.add), label: const Text('Novo registro'), onPressed: () async {
+        if (selectedCategory != null && selectedGroup != null) { await _edit(selectedCategory!); return; }
         final category = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [const ListTile(title: Text('Escolha a categoria')),
           for (final c in categoryDefs.where((e) => e['oculta'] != true)) ListTile(leading: Icon(chosenCategoryIcon(c), color: chosenCategoryColor(c)), title: Text(c['nome'].toString()), onTap: () => Navigator.pop(ctx, c['id']))])));
         if (category != null) _edit(category);
@@ -1081,9 +1408,11 @@ class _HomeState extends State<Home> {
       ]),
       body: loading ? const Center(child: CircularProgressIndicator()) : ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 96), children: [
         if (selectedCategory != null) ...[
-          Row(children: [IconButton(onPressed: () => setState(() {stopSelection(); selectedCategory = null; search = '';}), icon: const Icon(Icons.arrow_back)),
+          Row(children: [IconButton(onPressed: () => setState(() {stopSelection(); selectedCategory = null; selectedGroup = null; search = '';}), icon: const Icon(Icons.arrow_back)),
             Expanded(child: Text(categoryDefs.firstWhere((e) => e['id'] == selectedCategory)['nome'].toString(), style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)))]),
           const SizedBox(height: 12),
+          groupControls(),
+          const SizedBox(height: 8),
         ],
         TextField(key: ValueKey(selectedCategory), onChanged: (v) => setState(() { selectedIds.clear(); search = v.toLowerCase(); }),
           decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: selectedCategory == null ? 'Pesquisar em todos os registros...' : 'Pesquisar registros...')),
@@ -1109,7 +1438,7 @@ class _HomeState extends State<Home> {
                   Card(
                     clipBehavior: Clip.antiAlias,
                     child: InkWell(
-                      onTap: () => setState(() { stopSelection(); selectedCategory = category; search = ''; }),
+                      onTap: () => setState(() { stopSelection(); selectedCategory = category; selectedGroup = null; search = ''; }),
                       child: Padding(
                         padding: const EdgeInsets.all(12),
                         child: Column(
@@ -1154,8 +1483,9 @@ class _HomeState extends State<Home> {
       if (v is List) return v.any(matches);
       return v != null && (v is bool ? (v ? 'sim' : 'não') : v.toString().toLowerCase()).contains(query);
     }
+    if (recordGroup(item) != null && groupLabel(def, recordGroup(item)).toLowerCase().contains(query)) return true;
     return item.entries.any((e) {
-      if (['capaBase64', 'id', 'criadoEm', 'favorito'].contains(e.key)) return false;
+      if (['capaBase64', 'id', 'criadoEm', 'favorito', 'grupoId'].contains(e.key)) return false;
       if (e.key == 'personalizados' && e.value is Map) return (e.value as Map).entries.any((c) => !images.contains(c.key) && matches(c.value));
       return matches(e.value);
     });
@@ -1184,7 +1514,7 @@ class _HomeState extends State<Home> {
     final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria']);
     final custom = item['personalizados'];
     final rating = ratingValue(item['avaliacao']);
-    final description = _subtitle(item);
+    final description = [if (recordGroup(item) != null) groupLabel(def, recordGroup(item)), _subtitle(item)].where((v) => v.isNotEmpty).join(' · ');
     return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
       Text(global ? '${def['nome']} · $description' : description, maxLines: 2, overflow: TextOverflow.ellipsis),
       if (standardFields('${item['categoria']}').containsKey('avaliacao') && fieldVisible(def, 'avaliacao') && rating > 0)
@@ -1313,7 +1643,8 @@ class _CollectionTableEditorState extends State<CollectionTableEditor> {
 
 class Editor extends StatefulWidget {
   final String category; final Map<String, dynamic>? existing; final Map<String, dynamic> definition;
-  const Editor({super.key, required this.category, required this.definition, this.existing});
+  final String? initialGroup;
+  const Editor({super.key, required this.category, required this.definition, this.existing, this.initialGroup});
   @override State<Editor> createState() => _EditorState();
 }
 class _EditorState extends State<Editor> {
@@ -1321,6 +1652,7 @@ class _EditorState extends State<Editor> {
   late List<Map<String, String>> seasons;
   String formato = '', avaliacao = '', situacao = '';
   String capaBase64 = '';
+  String groupId = '';
   final Map<String, TextEditingController> customControllers = {};
   final Map<String, String> customSelections = {};
   final Map<String, List<String>> multipleValues = {};
@@ -1388,6 +1720,8 @@ class _EditorState extends State<Editor> {
   final keys = ['nome', 'ano', 'autor', 'preco', 'site', 'descricao', 'colecao', 'observacoes'];
   @override void initState() {
     super.initState(); final old = widget.existing ?? {};
+    final initial = widget.existing == null ? widget.initialGroup : recordGroup(old);
+    if (categoryGroups(widget.definition).any((g) => g['id'] == initial)) groupId = initial!;
     fields = {for (final k in keys) k: TextEditingController(text: '${old[k] ?? ''}')};
     loadMoney('preco', fields['preco']!);
     capaBase64 = '${old['capaBase64'] ?? ''}';
@@ -1529,7 +1863,7 @@ class _EditorState extends State<Editor> {
       if (widget.category == 'Jogos' && (widget.existing?['avaliacao'] == 'Bom' || widget.existing?['avaliacao'] == 'Ruim' || widget.existing?['avaliacaoAnterior'] != null)) 'avaliacaoAnterior': widget.existing?['avaliacaoAnterior'] ?? widget.existing?['avaliacao'] ?? avaliacao,
       if (widget.category == 'Jogos') 'situacao': situacao,
       if (widget.category == 'Séries') 'temporadas': seasons};
-    Navigator.pop(context, record);
+    Navigator.pop(context, withGroup(record, groupId));
   }
   Widget orderedInput(String key) {
     if (key.startsWith('custom:')) {
@@ -1572,6 +1906,12 @@ class _EditorState extends State<Editor> {
   }
   @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.definition['nome']}' : 'Editar: $recordTitle')),
     body: ListView(padding: const EdgeInsets.all(16), children: [
+      if (categoryGroups(widget.definition).isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 12), child: DropdownButtonFormField<String>(
+        initialValue: groupId, isExpanded: true, decoration: const InputDecoration(labelText: 'Grupo'),
+        items: [const DropdownMenuItem(value: '', child: Text('Sem grupo')),
+          for (final g in categoryGroups(widget.definition)) DropdownMenuItem(value: '${g['id']}', child: Text('${g['nome']}'))],
+        onChanged: (v) => setState(() => groupId = v ?? ''),
+      )),
       for (final key in orderedFieldLabels(widget.definition).keys) KeyedSubtree(key: ValueKey(key), child: orderedInput(key)),
       const SizedBox(height: 12), FilledButton.icon(onPressed: save, icon: const Icon(Icons.save_outlined), label: const Text('Salvar registro')),
       const SizedBox(height: 20), const Text('Todos os campos são opcionais, mas pelo menos um precisa ter dados.', textAlign: TextAlign.center, style: TextStyle(color: silver))
@@ -1621,6 +1961,130 @@ Future<String?> pickOptimizedImage({bool category = false, bool profile = false}
       }
     } finally { descriptor.dispose(); }
   } finally { buffer.dispose(); }
+}
+
+Future<List<Map<String, dynamic>>?> showGroupManager(BuildContext context,
+    Map<String, dynamic> category, List<Map<String, dynamic>> records) {
+  return showDialog<List<Map<String, dynamic>>>(context: context,
+    builder: (_) => GroupManagerDialog(category: category, records: records));
+}
+
+class GroupManagerDialog extends StatefulWidget {
+  final Map<String, dynamic> category;
+  final List<Map<String, dynamic>> records;
+  const GroupManagerDialog({super.key, required this.category, required this.records});
+  @override
+  State<GroupManagerDialog> createState() => _GroupManagerDialogState();
+}
+
+class _GroupManagerDialogState extends State<GroupManagerDialog> {
+  late final List<Map<String, dynamic>> groups = categoryGroups(widget.category);
+
+  Future<void> editGroup([Map<String, dynamic>? existing]) async {
+    final draft = existing == null
+        ? <String, dynamic>{'id': 'group_${newId()}', 'nome': '', 'icone': 'folder'}
+        : {...existing};
+    var groupName = '${draft['nome']}';
+    String? error;
+    final result = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) =>
+      StatefulBuilder(builder: (ctx, update) => AlertDialog(
+        title: Text(existing == null ? 'Novo grupo' : 'Editar grupo'),
+        content: SizedBox(width: 420, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextFormField(initialValue: groupName, onChanged: (v) => groupName = v, autofocus: true, decoration: InputDecoration(labelText: 'Nome do grupo', errorText: error)),
+          const SizedBox(height: 12),
+          SizedBox(height: 95, width: 180, child: CategoryCover(category: draft)),
+          Wrap(spacing: 6, children: [
+            TextButton.icon(onPressed: () async {
+              try {
+                final image = await pickOptimizedImage(category: true);
+                if (image != null && ctx.mounted) update(() => draft['capaBase64'] = image);
+              } catch (e) {
+                if (ctx.mounted) update(() => error = 'Não foi possível carregar a imagem.');
+              }
+            }, icon: const Icon(Icons.image_outlined), label: const Text('Escolher capa')),
+            if (draft['capaBase64'] != null)
+              TextButton(onPressed: () => update(() {draft.remove('capaBase64');}), child: const Text('Remover capa')),
+          ]),
+          const Text('Ícone'),
+          DropdownButton<String>(
+            isExpanded: true, value: categoryIconChoices.containsKey(draft['icone']) ? draft['icone'] as String : 'folder',
+            items: [for (final e in categoryIconChoices.entries) DropdownMenuItem(value: e.key,
+              child: Row(children: [Icon(e.value, color: red), const SizedBox(width: 8), Expanded(child: Text(e.key.replaceAll('_', ' '), overflow: TextOverflow.ellipsis))]))],
+            onChanged: (v) => update(() => draft['icone'] = v ?? 'folder'),
+          ),
+          Wrap(children: [for (final c in ['C81024', 'C7CBD2', '3B82F6', '22C55E', 'EAB308', 'F97316', 'A855F7', 'EC4899'])
+            IconButton(tooltip: 'Cor #$c', onPressed: () => update(() => draft['corIcone'] = c),
+              icon: Icon((draft['corIcone'] ?? 'C81024') == c ? Icons.check_circle : Icons.circle, color: chosenCategoryColor({'corIcone': c})))])
+        ]))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          FilledButton(onPressed: () {
+            final name = groupName.trim();
+            if (name.isEmpty || name.toLowerCase() == 'sem grupo' || name.toLowerCase() == 'todos' || groups.any((g) => g['id'] != draft['id'] && '${g['nome']}'.trim().toLowerCase() == name.toLowerCase())) {
+              update(() => error = 'Informe um nome único, diferente de Todos ou Sem grupo.'); return;
+            }
+            Navigator.pop(ctx, {...draft, 'nome': name});
+          }, child: const Text('Salvar')),
+        ],
+      )));
+    if (result == null || !mounted) return;
+    setState(() {
+      if (existing == null) { groups.add(result); }
+      else { groups[groups.indexOf(existing)] = result; }
+    });
+  }
+  Future<void> deleteGroup(Map<String, dynamic> group) async {
+    final count = widget.records.where((r) => r['categoria'] == widget.category['id'] && recordGroup(r) == group['id']).length;
+    final confirm = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: Text('Excluir ${group['nome']}?'),
+      content: Text('Os $count registro(s) serão mantidos na categoria, sem grupo.'),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir grupo'))],
+    ));
+    if (confirm == true && mounted) setState(() => groups.remove(group));
+  }
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text('Grupos: ${widget.category['nome']}'),
+    content: SizedBox(width: 550, height: 350, child: Column(children: [
+      const Text('Grupos são opcionais e usam os mesmos campos da categoria. Arraste para reordenar.'),
+      const SizedBox(height: 8),
+      Expanded(child: groups.isEmpty ? const Center(child: Text('Nenhum grupo criado.')) :
+        ReorderableListView.builder(
+          itemCount: groups.length, buildDefaultDragHandles: false,
+          onReorder: (oldIndex, newIndex) => setState(() {
+            if (newIndex > oldIndex) newIndex--;
+            groups.insert(newIndex, groups.removeAt(oldIndex));
+          }),
+          itemBuilder: (_, i) {
+            final g = groups[i];
+            final count = widget.records.where((r) => r['categoria'] == widget.category['id'] && recordGroup(r) == g['id']).length;
+            return ListTile(key: ValueKey(g['id']), contentPadding: EdgeInsets.zero,
+              leading: SizedBox(width: 36, height: 36, child: CategoryCover(category: g)),
+              title: Text('${g['nome']}', overflow: TextOverflow.ellipsis), subtitle: Text('$count registros'),
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                PopupMenuButton<String>(onSelected: (action) {
+                  if (action == 'edit') { editGroup(g); }
+                  if (action == 'delete') { deleteGroup(g); }
+                  if (action == 'up' && i > 0) setState(() => groups.insert(i - 1, groups.removeAt(i)));
+                  if (action == 'down' && i < groups.length - 1) setState(() => groups.insert(i + 1, groups.removeAt(i)));
+                }, itemBuilder: (_) => [
+                  const PopupMenuItem(value: 'edit', child: Text('Editar grupo')),
+                  if (i > 0) const PopupMenuItem(value: 'up', child: Text('Mover para cima')),
+                  if (i < groups.length - 1) const PopupMenuItem(value: 'down', child: Text('Mover para baixo')),
+                  const PopupMenuItem(value: 'delete', child: Text('Excluir grupo')),
+                ]),
+                ReorderableDragStartListener(index: i, child: const Padding(padding: EdgeInsets.all(8), child: Icon(Icons.drag_handle))),
+              ]));
+          },
+        )),
+      OutlinedButton.icon(onPressed: () => editGroup(), icon: const Icon(Icons.add), label: const Text('Novo grupo')),
+    ])),
+    actions: [
+      TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancelar')),
+      FilledButton(onPressed: () => Navigator.pop(context, groups), child: const Text('Salvar grupos')),
+    ],
+  );
 }
 
 class CategoryCover extends StatelessWidget {
@@ -1859,6 +2323,8 @@ class _CategoryManagerState extends State<CategoryManager> {
     if (ok != true) return;
     (category['campos'] as List).removeWhere((e) => (e as Map)['id'] == field['id']);
     if (category['ordemCampos'] is List) { (category['ordemCampos'] as List).remove('custom:${field['id']}'); }
+    final config = category['estatisticas'];
+    if (config is Map && config['campos'] is Map) (config['campos'] as Map).remove('custom:${field['id']}');
     for (final item in records.where((e) => e['categoria'] == category['id'])) {
       if (item['personalizados'] is Map) (item['personalizados'] as Map).remove(field['id']);
     }
@@ -1902,6 +2368,13 @@ class _CategoryManagerState extends State<CategoryManager> {
                 TextButton.icon(onPressed: () => removeCategoryCover(category), icon: const Icon(Icons.delete_outline), label: const Text('Remover capa')),
             ]),
           ])),
+          TextButton.icon(onPressed: () async {
+            final groups = await showGroupManager(context, category, records);
+            if (groups == null || !mounted) return;
+            if (groups.isEmpty) { category.remove('grupos'); } else { category['grupos'] = groups; }
+            records = reconcileGroups(records, '${category['id']}', groups);
+            await commit();
+          }, icon: const Icon(Icons.folder_outlined), label: const Text('Gerenciar grupos')),
           TextButton.icon(onPressed: () => reorderFields(category), icon: const Icon(Icons.swap_vert), label: const Text('Reordenar campos')),
           for (final entry in orderedFieldLabels(category).entries)
             if (entry.key.startsWith('custom:'))
