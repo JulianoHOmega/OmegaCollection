@@ -561,7 +561,9 @@ class _HomeState extends State<Home> {
     await _persist(reconcileGroups(items, category, groups),
         categoryDefs.map((c) => c['id'] == category ? categoryWithGroups(c, groups) : c).toList());
     if (mounted && selectedGroup != null && (categoryGroups(currentCategory).isEmpty ||
-        (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) openGroup(null);
+        (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) {
+      openGroup(null);
+    }
   }
   Future<void> moveRecords(String category, Set<String> ids) async {
     final def = categoryDefs.firstWhere((c) => c['id'] == category);
