@@ -1117,15 +1117,20 @@ class _HomeState extends State<Home> {
     finally { if (mounted) setState(() => saving = false); }
   }
   Future<void> _edit(String category, [Map<String, dynamic>? existing]) async {
-    final updated = await Navigator.push<Map<String, dynamic>>(context, MaterialPageRoute(builder: (_) => Editor(category: category, existing: existing, definition: categoryDefs.firstWhere((e) => e['id'] == category), initialGroup: existing == null && selectedCategory == category ? selectedGroup : null)));
-    if (updated == null) return;
+    final result = await Navigator.push<EditorResult>(context, MaterialPageRoute(builder: (_) => Editor(category: category, existing: existing, definition: categoryDefs.firstWhere((e) => e['id'] == category), initialGroup: existing == null && selectedCategory == category ? selectedGroup : null)));
+    if (result == null || !mounted) return;
+    final updated = result.record;
     final next = [...items];
     if (existing == null) {next.add({...updated, 'criadoEm': DateTime.now().toUtc().toIso8601String(), 'favorito': false});} else {
       final index = next.indexWhere((e) => e['id'] == existing['id']);
       if (index < 0) return;
       next[index] = {...updated, 'favorito': existing['favorito'] == true, 'criadoEm': creationDate(existing).toUtc().toIso8601String()};
     }
-    await _persist(next);
+    // Persist a new group and its first record together, in the same JSON write.
+    final newGroup = result.newGroup;
+    final nextCats = newGroup == null ? categoryDefs : categoryDefs.map((c) =>
+        c['id'] == category ? categoryWithGroups(c, [...categoryGroups(c), newGroup]) : c).toList();
+    await _persist(next, nextCats);
   }
   Future<void> _delete(Map<String, dynamic> item) async {
     final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
@@ -1643,6 +1648,12 @@ class _CollectionTableEditorState extends State<CollectionTableEditor> {
   }
 }
 
+class EditorResult {
+  final Map<String, dynamic> record;
+  final Map<String, dynamic>? newGroup;
+  const EditorResult(this.record, {this.newGroup});
+}
+
 class Editor extends StatefulWidget {
   final String category; final Map<String, dynamic>? existing; final Map<String, dynamic> definition;
   final String? initialGroup;
@@ -1655,6 +1666,9 @@ class _EditorState extends State<Editor> {
   String formato = '', avaliacao = '', situacao = '';
   String capaBase64 = '';
   String groupId = '';
+  // Draft metadata stays in the editor until the record is saved.
+  Map<String, dynamic>? pendingGroup;
+  static const createGroupOption = Object();
   final Map<String, TextEditingController> customControllers = {};
   final Map<String, String> customSelections = {};
   final Map<String, List<String>> multipleValues = {};
@@ -1741,6 +1755,93 @@ class _EditorState extends State<Editor> {
     seasons = (old['temporadas'] as List? ?? []).map((e) => Map<String, String>.from((e as Map).map((k, v) => MapEntry('$k', '$v')))).toList();
   }
   @override void dispose() {for (final c in fields.values) {c.dispose();} for (final c in customControllers.values) {c.dispose();} super.dispose();}
+  Future<void> createGroupInEditor() async {
+    final groups = categoryGroups(widget.definition);
+    var name = '';
+    final formKey = GlobalKey<FormState>();
+    final result = await showDialog<String>(context: context, builder: (ctx) {
+      void submit() {
+        if (formKey.currentState?.validate() == true) {
+          Navigator.pop(ctx, name.trim());
+        }
+      }
+      return AlertDialog(
+        title: const Text('Criar novo grupo'),
+        content: SizedBox(width: 360, child: Form(
+          key: formKey,
+          child: TextFormField(
+            autofocus: true,
+            textCapitalization: TextCapitalization.sentences,
+            decoration: const InputDecoration(labelText: 'Nome do grupo'),
+            onChanged: (value) => name = value,
+            onFieldSubmitted: (_) => submit(),
+            validator: (value) {
+              final normalized = (value ?? '').trim().toLowerCase();
+              if (normalized.isEmpty) return 'Informe o nome do grupo.';
+              if (normalized == 'todos' || normalized == 'sem grupo') {
+                return 'Escolha outro nome.';
+              }
+              if (groups.any((g) => '${g['nome']}'.trim().toLowerCase() == normalized)) {
+                return 'Já existe um grupo com esse nome.';
+              }
+              return null;
+            },
+          ),
+        )),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          FilledButton(onPressed: submit, child: const Text('Criar grupo')),
+        ],
+      );
+    });
+    if (result == null || !mounted) return;
+    final used = groups.map((g) => g['id']).toSet();
+    var id = 'group_${newId()}';
+    while (used.contains(id)) {
+      id = 'group_${newId()}';
+    }
+    setState(() {
+      pendingGroup = {'id': id, 'nome': result, 'icone': 'folder'};
+      groupId = id;
+    });
+  }
+
+  Widget groupInput() {
+    final groups = categoryGroups(widget.definition);
+    final draft = pendingGroup;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: InputDecorator(
+        decoration: const InputDecoration(labelText: 'Grupo (opcional)'),
+        child: DropdownButtonHideUnderline(
+          child: DropdownButton<Object>(
+            value: groupId,
+            isExpanded: true,
+            isDense: true,
+            items: [
+              const DropdownMenuItem<Object>(value: '', child: Text('Sem grupo')),
+              for (final g in groups)
+                DropdownMenuItem<Object>(value: g['id'], child: Text('${g['nome']}', overflow: TextOverflow.ellipsis)),
+              if (draft != null)
+                DropdownMenuItem<Object>(value: draft['id'], child: Text('${draft['nome']}', overflow: TextOverflow.ellipsis)),
+              const DropdownMenuItem<Object>(
+                value: createGroupOption,
+                child: Row(children: [Icon(Icons.add, color: red), SizedBox(width: 8), Expanded(child: Text('Criar novo grupo'))]),
+              ),
+            ],
+            onChanged: (value) {
+              if (value == createGroupOption) {
+                createGroupInEditor();
+              } else if (value is String) {
+                setState(() => groupId = value);
+              }
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget input(String key, String label, {TextInputType? keyboard}) => Padding(padding: const EdgeInsets.only(bottom: 12), child: TextField(controller: fields[key], keyboardType: keyboard, inputFormatters: key == 'ano' ? [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(4)] : null, maxLines: key == 'observacoes' || key == 'descricao' ? 3 : 1, decoration: InputDecoration(labelText: label)));
   Widget dropdown(String label, String value, List<String> choices, ValueChanged<String> update) => Padding(padding: const EdgeInsets.only(bottom: 12), child: DropdownButtonFormField<String>(initialValue: value, decoration: InputDecoration(labelText: label), items: ['', ...choices].map((v) => DropdownMenuItem(value: v, child: Text(v.isEmpty ? 'Não informado' : v))).toList(), onChanged: (v) => setState(() => update(v ?? ''))));
   Future<void> addSeason([int? index]) async {
@@ -1865,7 +1966,11 @@ class _EditorState extends State<Editor> {
       if (widget.category == 'Jogos' && (widget.existing?['avaliacao'] == 'Bom' || widget.existing?['avaliacao'] == 'Ruim' || widget.existing?['avaliacaoAnterior'] != null)) 'avaliacaoAnterior': widget.existing?['avaliacaoAnterior'] ?? widget.existing?['avaliacao'] ?? avaliacao,
       if (widget.category == 'Jogos') 'situacao': situacao,
       if (widget.category == 'Séries') 'temporadas': seasons};
-    Navigator.pop(context, withGroup(record, groupId));
+    final draft = pendingGroup;
+    Navigator.pop(context, EditorResult(
+      withGroup(record, groupId),
+      newGroup: draft != null && draft['id'] == groupId ? draft : null,
+    ));
   }
   Widget orderedInput(String key) {
     if (key.startsWith('custom:')) {
@@ -1908,12 +2013,7 @@ class _EditorState extends State<Editor> {
   }
   @override Widget build(BuildContext context) => Scaffold(appBar: AppBar(title: Text(widget.existing == null ? 'Novo: ${widget.definition['nome']}' : 'Editar: $recordTitle')),
     body: ListView(padding: const EdgeInsets.all(16), children: [
-      if (categoryGroups(widget.definition).isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 12), child: DropdownButtonFormField<String>(
-        initialValue: groupId, isExpanded: true, decoration: const InputDecoration(labelText: 'Grupo'),
-        items: [const DropdownMenuItem(value: '', child: Text('Sem grupo')),
-          for (final g in categoryGroups(widget.definition)) DropdownMenuItem(value: '${g['id']}', child: Text('${g['nome']}'))],
-        onChanged: (v) => setState(() => groupId = v ?? ''),
-      )),
+      groupInput(),
       for (final key in orderedFieldLabels(widget.definition).keys) KeyedSubtree(key: ValueKey(key), child: orderedInput(key)),
       const SizedBox(height: 12), FilledButton.icon(onPressed: save, icon: const Icon(Icons.save_outlined), label: const Text('Salvar registro')),
       const SizedBox(height: 20), const Text('Todos os campos são opcionais, mas pelo menos um precisa ter dados.', textAlign: TextAlign.center, style: TextStyle(color: silver))
