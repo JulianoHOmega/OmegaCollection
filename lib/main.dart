@@ -259,15 +259,18 @@ Map<String, dynamic> withGroupParent(Map<String, dynamic> group, String? parent)
   if (parent != null) copy['paiId'] = parent;
   return copy;
 }
-List<Map<String, dynamic>> reconcileGroups(List<Map<String, dynamic>> records, String category,
-    List<Map<String, dynamic>> groups, List<Map<String, dynamic>> oldGroups) {
-  final ids = groups.map((g) => g['id']).toSet();
-  return records.map((r) {
-    final id = recordGroup(r);
-    if (r['categoria'] != category || id == null || ids.contains(id)) return r;
-    final parent = parentOf(oldGroups, id);
-    return withGroup(r, ids.contains(parent) ? parent : null);
-  }).toList();
+List<Map<String, dynamic>> recordsAfterGroupDeletion(
+    List<Map<String, dynamic>> records, String category, Set<String> removedIds,
+    String? destination, {required bool keepRecords}) {
+  bool affected(Map<String, dynamic> record) =>
+      record['categoria'] == category && removedIds.contains(recordGroup(record));
+  return [
+    for (final record in records)
+      if (!affected(record))
+        record
+      else if (keepRecords)
+        withGroup(record, destination),
+  ];
 }
 String groupLabel(Map<String, dynamic> category, String? group) {
   final groups = categoryGroups(category);
@@ -646,11 +649,13 @@ class _HomeState extends State<Home> {
     final category = selectedCategory;
     if (category == null || saving) return;
     final oldGroups = categoryGroups(currentCategory);
-    final groups = await showGroupManager(context, currentCategory, items,
+    final result = await showGroupManager(context, currentCategory, items,
         initialParent: selectedGroup == null || selectedGroup == '' ? null : parentOf(oldGroups, selectedGroup) ?? selectedGroup);
-    if (groups == null || !mounted) return;
-    await _persist(reconcileGroups(items, category, groups, oldGroups),
+    if (result == null || !mounted) return;
+    final groups = result.groups;
+    await _persist(result.records,
         categoryDefs.map((c) => c['id'] == category ? categoryWithGroups(c, groups) : c).toList());
+    if (mounted) setState(stopSelection);
     if (mounted && selectedGroup != null && (categoryGroups(currentCategory).isEmpty ||
         (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) {
       final parent = parentOf(oldGroups, selectedGroup);
@@ -1587,6 +1592,7 @@ class _HomeState extends State<Home> {
           cats.map((c) => Map<String, dynamic>.from(jsonDecode(jsonEncode(c)) as Map)).toList());
         if (!mounted || selectedCategory == null) return;
         setState(() {
+          selectedIds.removeWhere((id) => !items.any((r) => '${r['id']}' == id));
           if (!categoryDefs.any((c) => c['id'] == selectedCategory && c['oculta'] != true)) {
             selectedCategory = null; selectedGroup = null; stopSelection();
           } else if (selectedGroup != null && (categoryGroups(currentCategory).isEmpty || (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) {
@@ -2303,9 +2309,15 @@ Future<String?> pickOptimizedImage({bool category = false, bool profile = false}
   } finally { buffer.dispose(); }
 }
 
-Future<List<Map<String, dynamic>>?> showGroupManager(BuildContext context,
+class GroupManagerResult {
+  final List<Map<String, dynamic>> groups;
+  final List<Map<String, dynamic>> records;
+  const GroupManagerResult(this.groups, this.records);
+}
+
+Future<GroupManagerResult?> showGroupManager(BuildContext context,
     Map<String, dynamic> category, List<Map<String, dynamic>> records, {String? initialParent}) {
-  return showDialog<List<Map<String, dynamic>>>(context: context,
+  return showDialog<GroupManagerResult>(context: context,
     builder: (_) => GroupManagerDialog(category: category, records: records, initialParent: initialParent));
 }
 
@@ -2320,6 +2332,8 @@ class GroupManagerDialog extends StatefulWidget {
 
 class _GroupManagerDialogState extends State<GroupManagerDialog> {
   late final List<Map<String, dynamic>> groups = categoryGroups(widget.category);
+  // Edits stay in this dialog until the user presses Salvar grupos.
+  late List<Map<String, dynamic>> records = [...widget.records];
   late String? managingParent = widget.initialParent;
   List<Map<String, dynamic>> get siblings => groupChildren(groups, managingParent);
   void reorder(int oldIndex, int newIndex) {
@@ -2386,18 +2400,59 @@ class _GroupManagerDialogState extends State<GroupManagerDialog> {
     });
   }
   Future<void> deleteGroup(Map<String, dynamic> group) async {
-    final count = widget.records.where((r) => r['categoria'] == widget.category['id'] && groupContains(groups, group['id'] as String, recordGroup(r))).length;
+    final id = group['id'] as String;
+    final parent = groupParent(group);
+    final isSubgroup = parent != null;
+    final removedIds = <String>{
+      id,
+      for (final g in groupChildren(groups, id)) g['id'] as String,
+    };
+    final category = widget.category['id'] as String;
+    final count = records.where((r) =>
+        r['categoria'] == category && removedIds.contains(recordGroup(r))).length;
+    final kind = isSubgroup ? 'subgrupo' : 'grupo';
     final confirm = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
-      title: Text('Excluir ${group['nome']}?'),
-      content: Text(groupParent(group) == null
-          ? 'Este grupo e seus subgrupos serão excluídos. Os $count registro(s) serão mantidos na categoria, sem grupo.'
-          : 'Os $count registro(s) serão mantidos no grupo principal.'),
-      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir grupo'))],
+      title: Text('Excluir $kind?'),
+      content: Text(
+        'Deseja excluir "${group['nome']}"?'
+        '${removedIds.length > 1 ? ' Seus ${removedIds.length - 1} subgrupo(s) também serão excluídos.' : ''}'
+        '\n\nRegistros vinculados: $count.',
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Não')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Sim')),
+      ],
     ));
-    if (confirm == true && mounted) {
-      setState(() => groups.removeWhere((g) => g['id'] == group['id'] || groupParent(g) == group['id']));
+    if (confirm != true || !mounted) return;
+
+    var keepRecords = true;
+    if (count > 0) {
+      final destination = isSubgroup
+          ? 'no grupo principal'
+          : 'na categoria, sem grupo';
+      final choice = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+        title: const Text('Manter os registros?'),
+        content: Text(
+          'Sim: manter os $count registro(s) $destination.\n\n'
+          'Não: excluir definitivamente os $count registro(s) junto com o $kind. '
+          'A exclusão será aplicada ao salvar os grupos.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Não, excluir registros', style: TextStyle(color: red))),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Sim, manter')),
+        ],
+      ));
+      if (choice == null || !mounted) return;
+      keepRecords = choice;
     }
+
+    setState(() {
+      records = recordsAfterGroupDeletion(records, category, removedIds, parent,
+          keepRecords: keepRecords);
+      groups.removeWhere((g) => removedIds.contains(g['id']));
+    });
   }
   @override
   Widget build(BuildContext context) => AlertDialog(
@@ -2416,7 +2471,7 @@ class _GroupManagerDialogState extends State<GroupManagerDialog> {
           onReorder: (oldIndex, newIndex) => setState(() => reorder(oldIndex, newIndex)),
           itemBuilder: (_, i) {
             final g = siblings[i];
-            final count = widget.records.where((r) => r['categoria'] == widget.category['id'] && groupContains(groups, g['id'] as String, recordGroup(r))).length;
+            final count = records.where((r) => r['categoria'] == widget.category['id'] && groupContains(groups, g['id'] as String, recordGroup(r))).length;
             return ListTile(key: ValueKey(g['id']), contentPadding: EdgeInsets.zero,
               leading: SizedBox(width: 36, height: 36, child: CategoryCover(category: g)),
               title: Text('${g['nome']}', overflow: TextOverflow.ellipsis), subtitle: Text('$count registros'),
@@ -2443,7 +2498,7 @@ class _GroupManagerDialogState extends State<GroupManagerDialog> {
     ])),
     actions: [
       TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancelar')),
-      FilledButton(onPressed: () => Navigator.pop(context, groups), child: const Text('Salvar grupos')),
+      FilledButton(onPressed: () => Navigator.pop(context, GroupManagerResult(groups, records)), child: const Text('Salvar grupos')),
     ],
   );
 }
@@ -2732,11 +2787,11 @@ class _CategoryManagerState extends State<CategoryManager> {
             ]),
           ])),
           TextButton.icon(onPressed: () async {
-            final oldGroups = categoryGroups(category);
-            final groups = await showGroupManager(context, category, records);
-            if (groups == null || !mounted) return;
+            final result = await showGroupManager(context, category, records);
+            if (result == null || !mounted) return;
+            final groups = result.groups;
             if (groups.isEmpty) { category.remove('grupos'); } else { category['grupos'] = groups; }
-            records = reconcileGroups(records, '${category['id']}', groups, oldGroups);
+            records = result.records;
             await commit();
           }, icon: const Icon(Icons.folder_outlined), label: const Text('Gerenciar grupos')),
           TextButton.icon(onPressed: () => reorderFields(category), icon: const Icon(Icons.swap_vert), label: const Text('Reordenar campos')),
