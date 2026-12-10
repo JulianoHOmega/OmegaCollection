@@ -240,15 +240,51 @@ Map<String, dynamic> withGroup(Map<String, dynamic> record, String? group) {
   if (group != null && group.isNotEmpty) copy['grupoId'] = group;
   return copy;
 }
-List<Map<String, dynamic>> reconcileGroups(List<Map<String, dynamic>> records, String category, List<Map<String, dynamic>> groups) {
+String? groupParent(Map<String, dynamic> group) => group['paiId'] as String?;
+String? parentOf(List<Map<String, dynamic>> groups, String? id) {
+  for (final g in groups) {
+    if (g['id'] == id) return groupParent(g);
+  }
+  return null;
+}
+List<Map<String, dynamic>> groupChildren(List<Map<String, dynamic>> groups, String? parent) =>
+    groups.where((g) => groupParent(g) == parent).toList();
+List<Map<String, dynamic>> groupTree(List<Map<String, dynamic>> groups) => [
+  for (final g in groupChildren(groups, null)) ...[g, ...groupChildren(groups, g['id'] as String)],
+];
+bool groupContains(List<Map<String, dynamic>> groups, String? scope, String? recordId) =>
+    scope == null || (scope == '' ? recordId == null : recordId == scope || parentOf(groups, recordId) == scope);
+Map<String, dynamic> withGroupParent(Map<String, dynamic> group, String? parent) {
+  final copy = {...group}..remove('paiId');
+  if (parent != null) copy['paiId'] = parent;
+  return copy;
+}
+List<Map<String, dynamic>> reconcileGroups(List<Map<String, dynamic>> records, String category,
+    List<Map<String, dynamic>> groups, List<Map<String, dynamic>> oldGroups) {
   final ids = groups.map((g) => g['id']).toSet();
-  return records.map((r) => r['categoria'] == category && !ids.contains(recordGroup(r)) ? withGroup(r, null) : r).toList();
+  return records.map((r) {
+    final id = recordGroup(r);
+    if (r['categoria'] != category || id == null || ids.contains(id)) return r;
+    final parent = parentOf(oldGroups, id);
+    return withGroup(r, ids.contains(parent) ? parent : null);
+  }).toList();
 }
 String groupLabel(Map<String, dynamic> category, String? group) {
-  for (final g in categoryGroups(category)) {
-    if (g['id'] == group) return '${g['nome']}';
+  final groups = categoryGroups(category);
+  for (final g in groups) {
+    if (g['id'] == group) {
+      final parent = groupParent(g);
+      final roots = groups.where((r) => r['id'] == parent);
+      return roots.isEmpty ? '${g['nome']}' : '${roots.first['nome']} / ${g['nome']}';
+    }
   }
   return 'Sem grupo';
+}
+String statisticGroup(Map<String, dynamic> category, String? scope, String? id) {
+  final groups = categoryGroups(category);
+  if (scope == null) return groupLabel(category, parentOf(groups, id) ?? id);
+  if (id == scope) return 'Diretamente neste grupo';
+  return groupLabel(category, id);
 }
 
 int ratingValue(dynamic value) {
@@ -300,7 +336,9 @@ class Store {
       if (raw != null && (raw is! List || raw.length != groups.length ||
           groups.any((g) => (g['id'] as String).isEmpty || (g['nome'] as String).trim().isEmpty ||
               ['sem grupo', 'todos'].contains((g['nome'] as String).trim().toLowerCase())) ||
-          groups.map((g) => (g['nome'] as String).trim().toLowerCase()).toSet().length != groups.length ||
+          groups.map((g) => jsonEncode([g['paiId'], (g['nome'] as String).trim().toLowerCase()])).toSet().length != groups.length ||
+          groups.any((g) => g['paiId'] != null && (g['paiId'] is! String || g['paiId'] == g['id'] ||
+              !groups.any((p) => p['id'] == g['paiId'] && p['paiId'] == null))) ||
           groups.map((g) => g['id']).toSet().length != groups.length)) {
         throw const FormatException('Grupos inválidos no backup.');
       }
@@ -600,20 +638,23 @@ class _HomeState extends State<Home> {
   String? selectedGroup;
   Map<String, dynamic> get currentCategory => categoryDefs.firstWhere((c) => c['id'] == selectedCategory);
   bool inSelectedGroup(Map<String, dynamic> record) =>
-      selectedGroup == null || (recordGroup(record) ?? '') == selectedGroup;
+      selectedGroup == null || groupContains(categoryGroups(currentCategory), selectedGroup, recordGroup(record));
   void openGroup(String? group) {
     setState(() { selectedGroup = group; stopSelection(); });
   }
   Future<void> manageGroups() async {
     final category = selectedCategory;
     if (category == null || saving) return;
-    final groups = await showGroupManager(context, currentCategory, items);
+    final oldGroups = categoryGroups(currentCategory);
+    final groups = await showGroupManager(context, currentCategory, items,
+        initialParent: selectedGroup == null || selectedGroup == '' ? null : parentOf(oldGroups, selectedGroup) ?? selectedGroup);
     if (groups == null || !mounted) return;
-    await _persist(reconcileGroups(items, category, groups),
+    await _persist(reconcileGroups(items, category, groups, oldGroups),
         categoryDefs.map((c) => c['id'] == category ? categoryWithGroups(c, groups) : c).toList());
     if (mounted && selectedGroup != null && (categoryGroups(currentCategory).isEmpty ||
         (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) {
-      openGroup(null);
+      final parent = parentOf(oldGroups, selectedGroup);
+      openGroup(groups.any((g) => g['id'] == parent) ? parent : null);
     }
   }
   Future<void> moveRecords(String category, Set<String> ids) async {
@@ -624,7 +665,7 @@ class _HomeState extends State<Home> {
       title: Text('Mover ${ids.length} registro(s) para'),
       children: [
         SimpleDialogOption(onPressed: () => Navigator.pop(ctx, ''), child: const Text('Sem grupo')),
-        for (final g in groups) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, g['id']), child: Text('${g['nome']}')),
+        for (final g in groupTree(groups)) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, g['id']), child: Text(groupLabel(def, g['id'] as String))),
       ],
     ));
     if (destination == null || !mounted || saving) return;
@@ -634,6 +675,7 @@ class _HomeState extends State<Home> {
   Widget groupControls() {
     final groups = categoryGroups(currentCategory);
     final records = items.where((r) => r['categoria'] == selectedCategory);
+    final visibleGroups = selectedGroup == '' ? <Map<String, dynamic>>[] : groupChildren(groups, selectedGroup);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
         OutlinedButton.icon(onPressed: saving ? null : manageGroups, icon: const Icon(Icons.create_new_folder_outlined), label: const Text('Gerenciar grupos')),
@@ -642,15 +684,20 @@ class _HomeState extends State<Home> {
           ChoiceChip(label: Text('Sem grupo (${records.where((r) => recordGroup(r) == null).length})'), selected: selectedGroup == '', onSelected: (_) => openGroup('')),
         ],
       ]),
-      if (groups.isNotEmpty) Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: LayoutBuilder(builder: (_, constraints) => Wrap(spacing: 8, runSpacing: 8, children: [
-        for (final group in groups) SizedBox(width: min(190.0, constraints.maxWidth), child: Card(
+      if (selectedGroup != null && selectedGroup != '') Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: TextButton.icon(onPressed: () => openGroup(parentOf(groups, selectedGroup)),
+          icon: const Icon(Icons.arrow_upward), label: Text(groupLabel(currentCategory, selectedGroup))),
+      ),
+      if (visibleGroups.isNotEmpty) Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: LayoutBuilder(builder: (_, constraints) => Wrap(spacing: 8, runSpacing: 8, children: [
+        for (final group in visibleGroups) SizedBox(width: min(190.0, constraints.maxWidth), child: Card(
           color: selectedGroup == group['id'] ? red.withAlpha(65) : null,
           clipBehavior: Clip.antiAlias,
           child: InkWell(onTap: () => openGroup('${group['id']}'), child: Padding(padding: const EdgeInsets.all(10), child: Column(children: [
             SizedBox(height: 65, child: CategoryCover(category: group)),
             const SizedBox(height: 6),
             Text('${group['nome']}', maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center),
-            Text('${records.where((r) => recordGroup(r) == group['id']).length} registros', style: const TextStyle(color: silver)),
+            Text('${records.where((r) => groupContains(groups, group['id'] as String, recordGroup(r))).length} registros', style: const TextStyle(color: silver)),
           ]))),
         )),
       ]))),
@@ -897,16 +944,18 @@ class _HomeState extends State<Home> {
     final config = statisticsConfig(def);
     final types = statisticTypes(def);
     final labels = orderedFieldLabels(def);
-    final groupDefs = categoryGroups(def);
+    final allGroups = categoryGroups(def);
+    final groupDefs = selectedGroup == '' ? <Map<String, dynamic>>[] : groupChildren(allGroups, selectedGroup);
     final charts = config['graficos'] != false;
     final metrics = config['campos'];
     final totals = <Widget>[];
     if (config['quantidade'] != false) totals.add(ListTile(title: const Text('Quantidade de registros'), trailing: Text('${records.length}')));
     if (config['favoritos'] == true) totals.add(ListTile(title: const Text('Favoritos'), trailing: Text('${records.where((r) => r['favorito'] == true).length}')));
-    if (selectedGroup == null && groupDefs.isNotEmpty && config['quantidade'] != false) {
+    if (groupDefs.isNotEmpty && config['quantidade'] != false) {
       totals.add(statisticBars('Registros por grupo', {
-        for (final g in groupDefs) '${g['nome']}': records.where((r) => recordGroup(r) == g['id']).length,
-        'Sem grupo': records.where((r) => recordGroup(r) == null).length,
+        for (final g in groupDefs) groupLabel(def, g['id'] as String): records.where((r) => groupContains(allGroups, g['id'] as String, recordGroup(r))).length,
+        if (selectedGroup == null) 'Sem grupo': records.where((r) => recordGroup(r) == null).length
+        else 'Diretamente neste grupo': records.where((r) => recordGroup(r) == selectedGroup).length,
       }, charts));
     }
     for (final f in types.entries) {
@@ -938,7 +987,7 @@ class _HomeState extends State<Home> {
         final value = double.tryParse(parts.last.replaceAll(',', '.'));
         if (value == null || !value.isFinite) continue;
         byCurrency.putIfAbsent(currency, () => []).add(value);
-        final group = groupLabel(def, recordGroup(r));
+        final group = statisticGroup(def, selectedGroup, recordGroup(r));
         byGroup.putIfAbsent(currency, () => {}).update(group, (n) => n + value, ifAbsent: () => value);
       }
       for (final e in byCurrency.entries) {
@@ -951,7 +1000,7 @@ class _HomeState extends State<Home> {
           if (ops.contains('min')) 'Menor valor: ${fmt(values.reduce((a, b) => a < b ? a : b))}',
           if (ops.contains('max')) 'Maior valor: ${fmt(values.reduce((a, b) => a > b ? a : b))}',
         ].join('\n'))));
-        if (charts && selectedGroup == null && groupDefs.isNotEmpty && ops.contains('sum')) {
+        if (charts && groupDefs.isNotEmpty && ops.contains('sum')) {
           totals.add(statisticBars('$label · Soma por grupo', byGroup[e.key]!, true, currency: e.key));
         }
       }
@@ -1289,9 +1338,9 @@ class _HomeState extends State<Home> {
       next[index] = {...updated, 'favorito': existing['favorito'] == true, 'criadoEm': creationDate(existing).toUtc().toIso8601String()};
     }
     // Persist a new group and its first record together, in the same JSON write.
-    final newGroup = result.newGroup;
-    final nextCats = newGroup == null ? categoryDefs : categoryDefs.map((c) =>
-        c['id'] == category ? categoryWithGroups(c, [...categoryGroups(c), newGroup]) : c).toList();
+    final newGroups = result.newGroups;
+    final nextCats = newGroups.isEmpty ? categoryDefs : categoryDefs.map((c) =>
+        c['id'] == category ? categoryWithGroups(c, [...categoryGroups(c), ...newGroups]) : c).toList();
     await _persist(next, nextCats);
   }
   Future<void> _delete(Map<String, dynamic> item) async {
@@ -1412,15 +1461,17 @@ class _HomeState extends State<Home> {
           target['campos'] = targetFields;
           final targetGroups = categoryGroups(target);
           final usedGroups = targetGroups.map((g) => '${g['id']}').toSet();
-          for (final group in categoryGroups(incoming)) {
+          for (final group in groupTree(categoryGroups(incoming))) {
             final oldGroup = '${group['id']}';
-            final matches = targetGroups.where((g) => '${g['nome']}'.trim().toLowerCase() == '${group['nome']}'.trim().toLowerCase()).toList();
+            final parent = groups[groupParent(group)];
+            final matches = targetGroups.where((g) => groupParent(g) == parent &&
+                '${g['nome']}'.trim().toLowerCase() == '${group['nome']}'.trim().toLowerCase()).toList();
             if (matches.isNotEmpty) {
               groups[oldGroup] = '${matches.first['id']}';
             } else {
               final id = usedGroups.add(oldGroup) ? oldGroup : fresh(usedGroups, 'group_');
               groups[oldGroup] = id;
-              targetGroups.add({...group, 'id': id});
+              targetGroups.add(withGroupParent({...group, 'id': id}, parent));
             }
           }
           if (targetGroups.isNotEmpty) target['grupos'] = targetGroups;
@@ -1580,7 +1631,13 @@ class _HomeState extends State<Home> {
       ]),
       body: loading ? const Center(child: CircularProgressIndicator()) : ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 96), children: [
         if (selectedCategory != null) ...[
-          Row(children: [IconButton(onPressed: () => setState(() {stopSelection(); selectedCategory = null; selectedGroup = null; search = '';}), icon: const Icon(Icons.arrow_back)),
+          Row(children: [IconButton(onPressed: () {
+            if (selectedGroup != null) {
+              openGroup(parentOf(categoryGroups(currentCategory), selectedGroup));
+            } else {
+              setState(() {stopSelection(); selectedCategory = null; selectedGroup = null; search = '';});
+            }
+          }, icon: const Icon(Icons.arrow_back)),
             Expanded(child: Text(categoryDefs.firstWhere((e) => e['id'] == selectedCategory)['nome'].toString(), style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)))]),
           const SizedBox(height: 12),
           groupControls(),
@@ -1817,8 +1874,8 @@ class _CollectionTableEditorState extends State<CollectionTableEditor> {
 
 class EditorResult {
   final Map<String, dynamic> record;
-  final Map<String, dynamic>? newGroup;
-  const EditorResult(this.record, {this.newGroup});
+  final List<Map<String, dynamic>> newGroups;
+  const EditorResult(this.record, {this.newGroups = const []});
 }
 
 class Editor extends StatefulWidget {
@@ -1834,7 +1891,7 @@ class _EditorState extends State<Editor> {
   String capaBase64 = '';
   String groupId = '';
   // Draft metadata stays in the editor until the record is saved.
-  Map<String, dynamic>? pendingGroup;
+  final List<Map<String, dynamic>> pendingGroups = [];
   static const createGroupOption = Object();
   final Map<String, TextEditingController> customControllers = {};
   final Map<String, String> customSelections = {};
@@ -1923,20 +1980,35 @@ class _EditorState extends State<Editor> {
   }
   @override void dispose() {for (final c in fields.values) {c.dispose();} for (final c in customControllers.values) {c.dispose();} super.dispose();}
   Future<void> createGroupInEditor() async {
-    final groups = categoryGroups(widget.definition);
+    final groups = [...categoryGroups(widget.definition), ...pendingGroups];
     var name = '';
+    String? parent = groupId.isEmpty ? null : (parentOf(groups, groupId) ?? groupId);
+    if (!groupChildren(groups, null).any((g) => g['id'] == parent)) parent = null;
     final formKey = GlobalKey<FormState>();
-    final result = await showDialog<String>(context: context, builder: (ctx) {
+    final result = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) {
       void submit() {
         if (formKey.currentState?.validate() == true) {
-          Navigator.pop(ctx, name.trim());
+          Navigator.pop(ctx, withGroupParent({'nome': name.trim()}, parent));
         }
       }
-      return AlertDialog(
-        title: const Text('Criar novo grupo'),
-        content: SizedBox(width: 360, child: Form(
+      return StatefulBuilder(builder: (ctx, update) => AlertDialog(
+        title: const Text('Criar grupo ou subgrupo'),
+        content: SizedBox(width: 360, child: SingleChildScrollView(child: Form(
           key: formKey,
-          child: TextFormField(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            DropdownButtonFormField<String>(
+              initialValue: parent ?? '',
+              isExpanded: true,
+              decoration: const InputDecoration(labelText: 'Grupo principal'),
+              items: [
+                const DropdownMenuItem(value: '', child: Text('Nenhum — grupo principal')),
+                for (final g in groupChildren(groups, null))
+                  DropdownMenuItem(value: g['id'] as String, child: Text('${g['nome']}', overflow: TextOverflow.ellipsis)),
+              ],
+              onChanged: (v) => update(() => parent = v == '' ? null : v),
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
             autofocus: true,
             textCapitalization: TextCapitalization.sentences,
             decoration: const InputDecoration(labelText: 'Nome do grupo'),
@@ -1948,18 +2020,19 @@ class _EditorState extends State<Editor> {
               if (normalized == 'todos' || normalized == 'sem grupo') {
                 return 'Escolha outro nome.';
               }
-              if (groups.any((g) => '${g['nome']}'.trim().toLowerCase() == normalized)) {
+              if (groups.any((g) => groupParent(g) == parent && '${g['nome']}'.trim().toLowerCase() == normalized)) {
                 return 'Já existe um grupo com esse nome.';
               }
               return null;
             },
           ),
-        )),
+           ]),
+        ))),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
           FilledButton(onPressed: submit, child: const Text('Criar grupo')),
         ],
-      );
+      ));
     });
     if (result == null || !mounted) return;
     final used = groups.map((g) => g['id']).toSet();
@@ -1968,18 +2041,18 @@ class _EditorState extends State<Editor> {
       id = 'group_${newId()}';
     }
     setState(() {
-      pendingGroup = {'id': id, 'nome': result, 'icone': 'folder'};
+      pendingGroups.add({...result, 'id': id, 'icone': 'folder'});
       groupId = id;
     });
   }
 
   Widget groupInput() {
-    final groups = categoryGroups(widget.definition);
-    final draft = pendingGroup;
+    final groups = [...categoryGroups(widget.definition), ...pendingGroups];
+    final definition = categoryWithGroups(widget.definition, groups);
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: InputDecorator(
-        decoration: const InputDecoration(labelText: 'Grupo (opcional)'),
+        decoration: const InputDecoration(labelText: 'Grupo ou subgrupo (opcional)'),
         child: DropdownButtonHideUnderline(
           child: DropdownButton<Object>(
             value: groupId,
@@ -1987,13 +2060,11 @@ class _EditorState extends State<Editor> {
             isDense: true,
             items: [
               const DropdownMenuItem<Object>(value: '', child: Text('Sem grupo')),
-              for (final g in groups)
-                DropdownMenuItem<Object>(value: g['id'], child: Text('${g['nome']}', overflow: TextOverflow.ellipsis)),
-              if (draft != null)
-                DropdownMenuItem<Object>(value: draft['id'], child: Text('${draft['nome']}', overflow: TextOverflow.ellipsis)),
+              for (final g in groupTree(groups))
+                DropdownMenuItem<Object>(value: g['id'], child: Text(groupLabel(definition, g['id'] as String), overflow: TextOverflow.ellipsis)),
               const DropdownMenuItem<Object>(
                 value: createGroupOption,
-                child: Row(children: [Icon(Icons.add, color: red), SizedBox(width: 8), Expanded(child: Text('Criar novo grupo'))]),
+                child: Row(children: [Icon(Icons.add, color: red), SizedBox(width: 8), Expanded(child: Text('Criar grupo ou subgrupo'))]),
               ),
             ],
             onChanged: (value) {
@@ -2133,10 +2204,10 @@ class _EditorState extends State<Editor> {
       if (widget.category == 'Jogos' && (widget.existing?['avaliacao'] == 'Bom' || widget.existing?['avaliacao'] == 'Ruim' || widget.existing?['avaliacaoAnterior'] != null)) 'avaliacaoAnterior': widget.existing?['avaliacaoAnterior'] ?? widget.existing?['avaliacao'] ?? avaliacao,
       if (widget.category == 'Jogos') 'situacao': situacao,
       if (widget.category == 'Séries') 'temporadas': seasons};
-    final draft = pendingGroup;
+    final parent = parentOf([...categoryGroups(widget.definition), ...pendingGroups], groupId);
     Navigator.pop(context, EditorResult(
       withGroup(record, groupId),
-      newGroup: draft != null && draft['id'] == groupId ? draft : null,
+      newGroups: pendingGroups.where((g) => g['id'] == groupId || g['id'] == parent).toList(),
     ));
   }
   Widget orderedInput(String key) {
@@ -2233,25 +2304,37 @@ Future<String?> pickOptimizedImage({bool category = false, bool profile = false}
 }
 
 Future<List<Map<String, dynamic>>?> showGroupManager(BuildContext context,
-    Map<String, dynamic> category, List<Map<String, dynamic>> records) {
+    Map<String, dynamic> category, List<Map<String, dynamic>> records, {String? initialParent}) {
   return showDialog<List<Map<String, dynamic>>>(context: context,
-    builder: (_) => GroupManagerDialog(category: category, records: records));
+    builder: (_) => GroupManagerDialog(category: category, records: records, initialParent: initialParent));
 }
 
 class GroupManagerDialog extends StatefulWidget {
   final Map<String, dynamic> category;
   final List<Map<String, dynamic>> records;
-  const GroupManagerDialog({super.key, required this.category, required this.records});
+  final String? initialParent;
+  const GroupManagerDialog({super.key, required this.category, required this.records, this.initialParent});
   @override
   State<GroupManagerDialog> createState() => _GroupManagerDialogState();
 }
 
 class _GroupManagerDialogState extends State<GroupManagerDialog> {
   late final List<Map<String, dynamic>> groups = categoryGroups(widget.category);
+  late String? managingParent = widget.initialParent;
+  List<Map<String, dynamic>> get siblings => groupChildren(groups, managingParent);
+  void reorder(int oldIndex, int newIndex) {
+    final ordered = siblings;
+    if (newIndex > oldIndex) newIndex--;
+    ordered.insert(newIndex, ordered.removeAt(oldIndex));
+    var i = 0;
+    for (var j = 0; j < groups.length; j++) {
+      if (groupParent(groups[j]) == managingParent) groups[j] = ordered[i++];
+    }
+  }
 
   Future<void> editGroup([Map<String, dynamic>? existing]) async {
     final draft = existing == null
-        ? <String, dynamic>{'id': 'group_${newId()}', 'nome': '', 'icone': 'folder'}
+        ? withGroupParent({'id': 'group_${newId()}', 'nome': '', 'icone': 'folder'}, managingParent)
         : {...existing};
     var groupName = '${draft['nome']}';
     String? error;
@@ -2289,7 +2372,7 @@ class _GroupManagerDialogState extends State<GroupManagerDialog> {
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
           FilledButton(onPressed: () {
             final name = groupName.trim();
-            if (name.isEmpty || name.toLowerCase() == 'sem grupo' || name.toLowerCase() == 'todos' || groups.any((g) => g['id'] != draft['id'] && '${g['nome']}'.trim().toLowerCase() == name.toLowerCase())) {
+            if (name.isEmpty || name.toLowerCase() == 'sem grupo' || name.toLowerCase() == 'todos' || groups.any((g) => g['id'] != draft['id'] && groupParent(g) == groupParent(draft) && '${g['nome']}'.trim().toLowerCase() == name.toLowerCase())) {
               update(() => error = 'Informe um nome único, diferente de Todos ou Sem grupo.'); return;
             }
             Navigator.pop(ctx, {...draft, 'nome': name});
@@ -2303,51 +2386,60 @@ class _GroupManagerDialogState extends State<GroupManagerDialog> {
     });
   }
   Future<void> deleteGroup(Map<String, dynamic> group) async {
-    final count = widget.records.where((r) => r['categoria'] == widget.category['id'] && recordGroup(r) == group['id']).length;
+    final count = widget.records.where((r) => r['categoria'] == widget.category['id'] && groupContains(groups, group['id'] as String, recordGroup(r))).length;
     final confirm = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
       title: Text('Excluir ${group['nome']}?'),
-      content: Text('Os $count registro(s) serão mantidos na categoria, sem grupo.'),
+      content: Text(groupParent(group) == null
+          ? 'Este grupo e seus subgrupos serão excluídos. Os $count registro(s) serão mantidos na categoria, sem grupo.'
+          : 'Os $count registro(s) serão mantidos no grupo principal.'),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
         FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir grupo'))],
     ));
-    if (confirm == true && mounted) setState(() => groups.remove(group));
+    if (confirm == true && mounted) {
+      setState(() => groups.removeWhere((g) => g['id'] == group['id'] || groupParent(g) == group['id']));
+    }
   }
   @override
   Widget build(BuildContext context) => AlertDialog(
     title: Text('Grupos: ${widget.category['nome']}'),
     content: SizedBox(width: 550, height: 350, child: Column(children: [
-      const Text('Grupos são opcionais e usam os mesmos campos da categoria. Arraste para reordenar.'),
+      Text(managingParent == null ? 'Grupos são opcionais. Toque em um grupo para gerenciar seus subgrupos. Arraste para reordenar.' : 'Subgrupos são opcionais. Arraste para reordenar.'),
+      if (managingParent != null) TextButton.icon(
+        onPressed: () => setState(() => managingParent = null),
+        icon: const Icon(Icons.arrow_back),
+        label: Text('Subgrupos: ${groupLabel(categoryWithGroups(widget.category, groups), managingParent)}'),
+      ),
       const SizedBox(height: 8),
-      Expanded(child: groups.isEmpty ? const Center(child: Text('Nenhum grupo criado.')) :
+      Expanded(child: siblings.isEmpty ? const Center(child: Text('Nenhum grupo neste nível.')) :
         ReorderableListView.builder(
-          itemCount: groups.length, buildDefaultDragHandles: false,
-          onReorder: (oldIndex, newIndex) => setState(() {
-            if (newIndex > oldIndex) newIndex--;
-            groups.insert(newIndex, groups.removeAt(oldIndex));
-          }),
+          itemCount: siblings.length, buildDefaultDragHandles: false,
+          onReorder: (oldIndex, newIndex) => setState(() => reorder(oldIndex, newIndex)),
           itemBuilder: (_, i) {
-            final g = groups[i];
-            final count = widget.records.where((r) => r['categoria'] == widget.category['id'] && recordGroup(r) == g['id']).length;
+            final g = siblings[i];
+            final count = widget.records.where((r) => r['categoria'] == widget.category['id'] && groupContains(groups, g['id'] as String, recordGroup(r))).length;
             return ListTile(key: ValueKey(g['id']), contentPadding: EdgeInsets.zero,
               leading: SizedBox(width: 36, height: 36, child: CategoryCover(category: g)),
               title: Text('${g['nome']}', overflow: TextOverflow.ellipsis), subtitle: Text('$count registros'),
+              onTap: managingParent == null ? () => setState(() => managingParent = g['id'] as String) : null,
               trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                 PopupMenuButton<String>(onSelected: (action) {
                   if (action == 'edit') { editGroup(g); }
                   if (action == 'delete') { deleteGroup(g); }
-                  if (action == 'up' && i > 0) setState(() => groups.insert(i - 1, groups.removeAt(i)));
-                  if (action == 'down' && i < groups.length - 1) setState(() => groups.insert(i + 1, groups.removeAt(i)));
+                  if (action == 'up' && i > 0) setState(() => reorder(i, i - 1));
+                  if (action == 'down' && i < siblings.length - 1) setState(() => reorder(i, i + 2));
+                  if (action == 'children') setState(() => managingParent = g['id'] as String);
                 }, itemBuilder: (_) => [
+                  if (managingParent == null) const PopupMenuItem(value: 'children', child: Text('Gerenciar subgrupos')),
                   const PopupMenuItem(value: 'edit', child: Text('Editar grupo')),
                   if (i > 0) const PopupMenuItem(value: 'up', child: Text('Mover para cima')),
-                  if (i < groups.length - 1) const PopupMenuItem(value: 'down', child: Text('Mover para baixo')),
+                  if (i < siblings.length - 1) const PopupMenuItem(value: 'down', child: Text('Mover para baixo')),
                   const PopupMenuItem(value: 'delete', child: Text('Excluir grupo')),
                 ]),
                 ReorderableDragStartListener(index: i, child: const Padding(padding: EdgeInsets.all(8), child: Icon(Icons.drag_handle))),
               ]));
           },
         )),
-      OutlinedButton.icon(onPressed: () => editGroup(), icon: const Icon(Icons.add), label: const Text('Novo grupo')),
+      OutlinedButton.icon(onPressed: () => editGroup(), icon: const Icon(Icons.add), label: Text(managingParent == null ? 'Novo grupo' : 'Novo subgrupo')),
     ])),
     actions: [
       TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancelar')),
@@ -2640,10 +2732,11 @@ class _CategoryManagerState extends State<CategoryManager> {
             ]),
           ])),
           TextButton.icon(onPressed: () async {
+            final oldGroups = categoryGroups(category);
             final groups = await showGroupManager(context, category, records);
             if (groups == null || !mounted) return;
             if (groups.isEmpty) { category.remove('grupos'); } else { category['grupos'] = groups; }
-            records = reconcileGroups(records, '${category['id']}', groups);
+            records = reconcileGroups(records, '${category['id']}', groups, oldGroups);
             await commit();
           }, icon: const Icon(Icons.folder_outlined), label: const Text('Gerenciar grupos')),
           TextButton.icon(onPressed: () => reorderFields(category), icon: const Icon(Icons.swap_vert), label: const Text('Reordenar campos')),
