@@ -5,6 +5,7 @@ import 'package:cryptography/cryptography.dart';
 import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' as gestures;
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -635,6 +636,23 @@ class OmegaApp extends StatelessWidget {
 }
 
 class Home extends StatefulWidget { final VoidCallback onProfiles; const Home({super.key, required this.onProfiles}); @override State<Home> createState() => _HomeState(); }
+// A history entry is an in-memory snapshot of a navigation screen, not a record
+// in the collection. No additional data is written to the JSON.
+class CollectionLocation {
+  final String? category;
+  final String? group;
+  final String query;
+  final bool favorites;
+  final double offset;
+  const CollectionLocation({
+    this.category,
+    this.group,
+    this.query = '',
+    this.favorites = false,
+    this.offset = 0,
+  });
+}
+
 class _HomeState extends State<Home> {
   List<Map<String, dynamic>> items = [];
   List<Map<String, dynamic>> categoryDefs = categories.map(defaultCategory).toList();
@@ -647,41 +665,304 @@ class _HomeState extends State<Home> {
   Map<String, dynamic> get currentCategory => categoryDefs.firstWhere((c) => c['id'] == selectedCategory);
   bool inSelectedGroup(Map<String, dynamic> record) =>
       selectedGroup == null || groupContains(categoryGroups(currentCategory), selectedGroup, recordGroup(record));
-  void openGroup(String? group) {
-    setState(() { selectedGroup = group; stopSelection(); });
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
+  final _navigationFocus = FocusNode(debugLabel: 'Collection navigation');
+  final _searchFocus = FocusNode(debugLabel: 'Collection search');
+  final _searchController = TextEditingController();
+  final _scrollController = ScrollController(keepScrollOffset: false);
+  final _backHistory = <CollectionLocation>[];
+  final _forwardHistory = <CollectionLocation>[];
+  int _navigationRevision = 0;
+  double? _pendingOffset;
+  DateTime? _lastHardwareNavigation;
+  String? _lastHardwareSource;
+  bool? _lastHardwareForward;
+
+  ScrollPosition? get _listPosition =>
+      _scrollController.positions.length == 1 ? _scrollController.position : null;
+
+  CollectionLocation _currentLocation() => CollectionLocation(
+    category: selectedCategory,
+    group: selectedGroup,
+    query: _searchController.text,
+    favorites: favoritesOnly,
+    offset: _pendingOffset ?? _listPosition?.pixels ?? 0,
+  );
+
+  bool _validLocation(CollectionLocation location) {
+    if (location.category == null) return location.group == null;
+    final matches = categoryDefs.where((c) => c['id'] == location.category && c['oculta'] != true);
+    if (matches.isEmpty) return false;
+    if (location.group == null) return true;
+    final groups = categoryGroups(matches.first);
+    return location.group == '' ? groups.isNotEmpty : groups.any((g) => g['id'] == location.group);
   }
-  void goHome() {
+
+  void _pruneHistory() {
+    _backHistory.removeWhere((location) => !_validLocation(location));
+    _forwardHistory.removeWhere((location) => !_validLocation(location));
+  }
+
+  void _remember(List<CollectionLocation> history, CollectionLocation location) {
+    if (!_validLocation(location)) return;
+    history.add(location);
+    if (history.length > 100) history.removeAt(0);
+  }
+
+  void _applyLocation(CollectionLocation location) {
+    if (!mounted) return;
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      _navigationFocus.requestFocus();
+    }
     setState(() {
+      selectedCategory = location.category;
+      selectedGroup = location.group;
+      search = location.query.toLowerCase();
+      favoritesOnly = location.favorites;
+      _searchController.text = location.query;
       stopSelection();
-      selectedCategory = null;
-      selectedGroup = null;
-      search = '';
-      favoritesOnly = false;
+      _navigationRevision++;
+      _pendingOffset = location.offset;
     });
+    // A newly built list may have a different extent; clamp the saved position.
+    final revision = _navigationRevision;
+    void restoreOffset(int attempt) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || revision != _navigationRevision) return;
+        final position = _listPosition;
+        if (position != null && position.hasContentDimensions) {
+          final target = location.offset.clamp(position.minScrollExtent, position.maxScrollExtent).toDouble();
+          position.jumpTo(target);
+          if (target < location.offset && attempt < 2) {
+            restoreOffset(attempt + 1);
+            WidgetsBinding.instance.ensureVisualUpdate();
+            return;
+          }
+        }
+        _pendingOffset = null;
+      });
+    }
+    restoreOffset(0);
   }
+
+  void _navigate(CollectionLocation location) {
+    if (!_validLocation(location)) return;
+    final current = _currentLocation();
+    if (current.category == location.category && current.group == location.group &&
+        current.query == location.query && current.favorites == location.favorites) {
+      return;
+    }
+    _remember(_backHistory, current);
+    _forwardHistory.clear();
+    _applyLocation(location);
+  }
+
+  void openCategory(String category) => _navigate(CollectionLocation(
+    category: category,
+    favorites: favoritesOnly,
+  ));
+
+  void openGroup(String? group) => _navigate(CollectionLocation(
+    category: selectedCategory,
+    group: group,
+    query: _searchController.text,
+    favorites: favoritesOnly,
+  ));
+
+  void goHome() => _navigate(const CollectionLocation());
+
+  bool get canGoBack => _backHistory.any(_validLocation) ||
+      selectedCategory != null || search.isNotEmpty || favoritesOnly;
+  bool get canGoForward => _forwardHistory.any(_validLocation);
+
   void goBack() {
-    if (selectedGroup != null) {
-      openGroup(parentOf(categoryGroups(currentCategory), selectedGroup));
+    _pruneHistory();
+    final current = _currentLocation();
+    if (_backHistory.isNotEmpty) {
+      _remember(_forwardHistory, current);
+      _applyLocation(_backHistory.removeLast());
+    } else if (selectedCategory != null) {
+      _remember(_forwardHistory, current);
+      final parent = selectedGroup == null ? null : parentOf(categoryGroups(currentCategory), selectedGroup);
+      _applyLocation(selectedGroup == null
+          ? const CollectionLocation()
+          : CollectionLocation(category: selectedCategory, group: parent,
+              query: current.query, favorites: current.favorites));
+    } else if (search.isNotEmpty || favoritesOnly) {
+      _remember(_forwardHistory, current);
+      _applyLocation(const CollectionLocation());
+    }
+  }
+
+  void goForward() {
+    _pruneHistory();
+    if (_forwardHistory.isEmpty) return;
+    _remember(_backHistory, _currentLocation());
+    _applyLocation(_forwardHistory.removeLast());
+  }
+
+  // Clear navigation only after a successful import or collection reset.
+  void _clearNavigation() {
+    _backHistory.clear();
+    _forwardHistory.clear();
+    _applyLocation(const CollectionLocation());
+  }
+
+  bool get _navigationAvailable => mounted && !loading && !saving &&
+      ModalRoute.of(context)?.isCurrent == true &&
+      _scaffoldKey.currentState?.isDrawerOpen != true;
+
+  bool get _editingText {
+    if (_searchFocus.hasFocus) return true;
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    return focusContext != null &&
+        (focusContext.widget is EditableText ||
+            focusContext.findAncestorStateOfType<EditableTextState>() != null);
+  }
+
+  void _scrollList(LogicalKeyboardKey key) {
+    final position = _listPosition;
+    if (position == null || !position.hasContentDimensions) return;
+    final double target;
+    if (key == LogicalKeyboardKey.home) {
+      target = position.minScrollExtent;
+    } else if (key == LogicalKeyboardKey.end) {
+      target = position.maxScrollExtent;
     } else {
-      goHome();
+      final page = key == LogicalKeyboardKey.pageUp || key == LogicalKeyboardKey.pageDown;
+      final double step = page ? position.viewportDimension * 0.9 : 68.0;
+      final up = key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.pageUp;
+      target = position.pixels + (up ? -step : step);
+    }
+    position.jumpTo(target.clamp(position.minScrollExtent, position.maxScrollExtent).toDouble());
+  }
+
+  void _focusSearch() {
+    if (_searchFocus.hasFocus) return;
+    final position = _listPosition;
+    if (position != null && position.hasContentDimensions) {
+      position.jumpTo(position.minScrollExtent);
+    }
+    if (_searchFocus.context != null) {
+      _searchFocus.requestFocus();
+      return;
+    }
+    final revision = _navigationRevision;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_navigationAvailable || revision != _navigationRevision) return;
+      if (_searchFocus.context != null) _searchFocus.requestFocus();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  // Some mouse drivers emit both an XButton pointer event and a BrowserBack
+  // or BrowserForward key. Suppress only the corresponding cross-source echo.
+  void _hardwareNavigate(bool forward, String source) {
+    final now = DateTime.now();
+    final previous = _lastHardwareNavigation;
+    final crossSourceEcho = (source == 'mouse' && _lastHardwareSource == 'browserKey') ||
+        (source == 'browserKey' && _lastHardwareSource == 'mouse');
+    if (previous != null && _lastHardwareForward == forward &&
+        crossSourceEcho && now.difference(previous).inMilliseconds < 200) {
+      return;
+    }
+    _lastHardwareNavigation = now;
+    _lastHardwareSource = source;
+    _lastHardwareForward = forward;
+    if (forward) {
+      goForward();
+    } else {
+      goBack();
+    }
+  }
+
+  KeyEventResult _onNavigationKey(FocusNode node, KeyEvent event) {
+    if (!_navigationAvailable || event.synthesized ||
+        (event is! KeyDownEvent && event is! KeyRepeatEvent)) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    // Escape ends focus in the home search, but never closes the app.
+    if (key == LogicalKeyboardKey.escape && _searchFocus.hasFocus) {
+      _navigationFocus.requestFocus();
+      return KeyEventResult.handled;
+    }
+    // Do not consume text editing keys, including Backspace, arrows and Home/End.
+    if (_editingText) return KeyEventResult.ignored;
+
+    final keyboard = HardwareKeyboard.instance;
+    final ctrl = keyboard.isControlPressed;
+    final alt = keyboard.isAltPressed;
+    final shift = keyboard.isShiftPressed;
+    final meta = keyboard.isMetaPressed;
+    if (ctrl && !alt && !shift && !meta && key == LogicalKeyboardKey.keyF) {
+      if (event is KeyDownEvent) _focusSearch();
+      return KeyEventResult.handled;
+    }
+    if (ctrl && !alt && !shift && !meta && key == LogicalKeyboardKey.keyN) {
+      if (event is KeyDownEvent) newRecord();
+      return KeyEventResult.handled;
+    }
+    if (alt && !ctrl && !shift && !meta &&
+        (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight)) {
+      if (event is KeyDownEvent) {
+        _hardwareNavigate(key == LogicalKeyboardKey.arrowRight, 'shortcut');
+      }
+      return KeyEventResult.handled;
+    }
+    if (ctrl || alt || shift || meta) return KeyEventResult.ignored;
+    if (key == LogicalKeyboardKey.backspace || key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.browserForward) {
+      if (event is KeyDownEvent) {
+        _hardwareNavigate(key == LogicalKeyboardKey.browserForward,
+            key == LogicalKeyboardKey.backspace ? 'shortcut' : 'browserKey');
+      }
+      // Ignore repeats so a held Backspace cannot race through the history.
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape && selecting) {
+      setState(stopSelection);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.pageUp || key == LogicalKeyboardKey.pageDown ||
+        key == LogicalKeyboardKey.home || key == LogicalKeyboardKey.end) {
+      _scrollList(key);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _onNavigationPointer(gestures.PointerDownEvent event) {
+    if (!_navigationAvailable || _editingText || event.kind != ui.PointerDeviceKind.mouse) return;
+    if ((event.buttons & gestures.kBackMouseButton) != 0) {
+      _hardwareNavigate(false, 'mouse');
+    } else if ((event.buttons & gestures.kForwardMouseButton) != 0) {
+      _hardwareNavigate(true, 'mouse');
     }
   }
   Widget fixedCategoryHeader() => Padding(
     padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
     child: Row(children: [
       IconButton(
-        tooltip: selectedGroup == null ? 'Voltar à tela inicial' : 'Voltar ao nível anterior',
-        onPressed: goBack,
+        tooltip: 'Voltar (Backspace ou Alt + ←)',
+        onPressed: canGoBack ? goBack : null,
         icon: const Icon(Icons.arrow_back),
       ),
       Expanded(child: Text(
-        selectedGroup == null ? '${currentCategory['nome']}'
-            : '${currentCategory['nome']} / ${groupLabel(currentCategory, selectedGroup)}',
+        selectedCategory == null ? 'Tela inicial'
+            : selectedGroup == null ? '${currentCategory['nome']}'
+                : '${currentCategory['nome']} / ${groupLabel(currentCategory, selectedGroup)}',
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
       )),
-      if (selectedGroup != null) IconButton(
+      if (canGoForward) IconButton(
+        tooltip: 'Avançar (Alt + →)',
+        onPressed: goForward,
+        icon: const Icon(Icons.arrow_forward),
+      ),
+      if (selectedCategory != null) IconButton(
         tooltip: 'Ir para a tela inicial',
         onPressed: goHome,
         icon: const Icon(Icons.home_outlined),
@@ -702,8 +983,11 @@ class _HomeState extends State<Home> {
     if (mounted && selectedGroup != null && (categoryGroups(currentCategory).isEmpty ||
         (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) {
       final parent = parentOf(oldGroups, selectedGroup);
-      openGroup(groups.any((g) => g['id'] == parent) ? parent : null);
+      _applyLocation(CollectionLocation(category: selectedCategory,
+          group: groups.any((g) => g['id'] == parent) ? parent : null,
+          query: _searchController.text, favorites: favoritesOnly));
     }
+    if (mounted) _pruneHistory();
   }
   Future<void> moveRecords(String category, Set<String> ids) async {
     final def = categoryDefs.firstWhere((c) => c['id'] == category);
@@ -1232,6 +1516,14 @@ class _HomeState extends State<Home> {
   }
 
   @override void initState() { super.initState(); _load(); }
+  @override
+  void dispose() {
+    _navigationFocus.dispose();
+    _searchFocus.dispose();
+    _searchController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
   Future<void> _load() async {
     try {
       await VisualSettings.load();
@@ -1240,7 +1532,7 @@ class _HomeState extends State<Home> {
         if (!mounted) return;
         final defaults = await showDialog<bool>(context: context, barrierDismissible: false, builder: (ctx) => PopScope(canPop: false, child: AlertDialog(
           title: const Text('Carregar categorias padrão?'),
-          content: const Text('Deseja começar com Filmes, Séries, Livros, Jogos e Sites?'),
+          content: const Text('Deseja começar com as categorias Filmes, Séries, Livros, Jogos e Sites?'),
           actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Não')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Sim'))],
         )));
         if (!mounted) return;
@@ -1579,7 +1871,8 @@ class _HomeState extends State<Home> {
         final stamped = mode == 'merge' ? stampCategoryChanges(next, nextCats) : nextCats;
         await Store.save(next, stamped);
         if (!mounted) return;
-        setState(() {items = next; categoryDefs = stamped; stopSelection(); selectedCategory = null; selectedGroup = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();});
+        setState(() {items = next; categoryDefs = stamped; filters.clear(); sortBy.clear(); descending.clear();});
+        _clearNavigation();
         _message(mode == 'merge' ? 'Mesclagem concluída: $added acrescentado(s), $skipped idêntico(s) ignorado(s).' : 'Backup restaurado com as categorias do arquivo.');
       } finally { if (mounted) setState(() => saving = false); }
     } catch (e) { _message('Falha ao importar: $e'); }
@@ -1608,7 +1901,7 @@ class _HomeState extends State<Home> {
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
         title: const Text('Carregar categorias padrão?'),
-        content: const Text('Deseja começar com Filmes, Séries, Livros, Jogos e Sites?'),
+        content: const Text('Deseja começar com as categorias Filmes, Séries, Livros, Jogos e Sites?'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Não')),
@@ -1625,12 +1918,9 @@ class _HomeState extends State<Home> {
       setState(() {
         items = [];
         categoryDefs = nextCats;
-        stopSelection();
-        selectedCategory = null;
-        selectedGroup = null;
-        search = '';
-        favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();
+        filters.clear(); sortBy.clear(); descending.clear();
       });
+      _clearNavigation();
       _message('Estado inicial restaurado.');
     } catch (e) {
       _message('Não foi possível restaurar: $e');
@@ -1653,21 +1943,46 @@ class _HomeState extends State<Home> {
         await _persist(
           records.map((r) => Map<String, dynamic>.from(jsonDecode(jsonEncode(r)) as Map)).toList(),
           cats.map((c) => Map<String, dynamic>.from(jsonDecode(jsonEncode(c)) as Map)).toList());
-        if (!mounted || selectedCategory == null) return;
+        if (!mounted) return;
         setState(() {
+          _pruneHistory();
           selectedIds.removeWhere((id) => !items.any((r) => '${r['id']}' == id));
-          if (!categoryDefs.any((c) => c['id'] == selectedCategory && c['oculta'] != true)) {
-            selectedCategory = null; selectedGroup = null; stopSelection();
-          } else if (selectedGroup != null && (categoryGroups(currentCategory).isEmpty || (selectedGroup != '' && !categoryGroups(currentCategory).any((g) => g['id'] == selectedGroup)))) {
-            selectedGroup = null; stopSelection();
-          }
         });
+        if (!_validLocation(_currentLocation())) {
+          final category = selectedCategory;
+          final fallback = CollectionLocation(category: category, query: _searchController.text, favorites: favoritesOnly);
+          _applyLocation(_validLocation(fallback) ? fallback : const CollectionLocation());
+        }
       },
     )));
   }
+  Future<void> newRecord() async {
+    if (loading || saving) return;
+    if (selectedCategory != null && selectedGroup != null) {
+      await _edit(selectedCategory!);
+      return;
+    }
+    final category = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [
+      const ListTile(title: Text('Escolha a categoria')),
+      for (final c in orderedCategories())
+        ListTile(leading: Icon(chosenCategoryIcon(c), color: chosenCategoryColor(c)), title: Text(c['nome'].toString()), onTap: () => Navigator.pop(ctx, c['id'])),
+    ])));
+    if (category != null && mounted && !saving) await _edit(category);
+  }
+
   @override Widget build(BuildContext context) {
     final visibleCategories = orderedCategories().where((c) => items.any((i) => i['categoria'] == c['id'])).map((e) => e['id'].toString()).toList();
-    return Scaffold(appBar: AppBar(title: const Row(mainAxisSize: MainAxisSize.min, children: [Text('Ω', style: TextStyle(color: red, fontSize: 32, fontWeight: FontWeight.bold)), SizedBox(width: 10), Text('OmegaCollection')])),
+    return Focus(
+      focusNode: _navigationFocus,
+      autofocus: true,
+      skipTraversal: true,
+      onKeyEvent: _onNavigationKey,
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: _onNavigationPointer,
+        child: Scaffold(
+          key: _scaffoldKey,
+          appBar: AppBar(title: const Row(mainAxisSize: MainAxisSize.min, children: [Text('Ω', style: TextStyle(color: red, fontSize: 32, fontWeight: FontWeight.bold)), SizedBox(width: 10), Text('OmegaCollection')])),
       drawer: Drawer(child: SafeArea(child: ListView(children: [ListTile(leading: Profiles.active == null ? null : ProfileAvatar(photo: Profiles.active?['photoBase64'] as String?), title: const Text('OmegaCollection'), subtitle: Text(Profiles.active == null ? 'Sua coleção. Seu universo.' : 'Perfil: ${Profiles.active!["name"]}')),
         ListTile(leading: const Icon(Icons.people_outline, color: red), title: const Text('Gerenciar perfis'), onTap: loading || saving ? null : () { Navigator.pop(context); VisualSettings.font.value = 1.0; widget.onProfiles(); }),
         ListTile(leading: const Icon(Icons.tune, color: red), title: const Text('Personalização visual'), onTap: loading || saving ? null : () { Navigator.pop(context); showVisualSettings(); }),
@@ -1691,28 +2006,25 @@ class _HomeState extends State<Home> {
           icon: const Icon(Icons.tune), label: const Text('Gerenciar categorias'),
           onPressed: _manageCategories,
         ),
-        FloatingActionButton.extended(heroTag: 'new_record', backgroundColor: red, foregroundColor: Colors.white, icon: const Icon(Icons.add), label: const Text('Novo registro'), onPressed: () async {
-        if (selectedCategory != null && selectedGroup != null) { await _edit(selectedCategory!); return; }
-        final category = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(child: ListView(shrinkWrap: true, children: [const ListTile(title: Text('Escolha a categoria')),
-          for (final c in orderedCategories()) ListTile(leading: Icon(chosenCategoryIcon(c), color: chosenCategoryColor(c)), title: Text(c['nome'].toString()), onTap: () => Navigator.pop(ctx, c['id']))])));
-        if (category != null) _edit(category);
-      }),
+        FloatingActionButton.extended(heroTag: 'new_record', backgroundColor: red, foregroundColor: Colors.white, icon: const Icon(Icons.add), label: const Text('Novo registro'), onPressed: newRecord),
       ]),
       body: loading ? const Center(child: CircularProgressIndicator()) : Column(children: [
-        if (selectedCategory != null) fixedCategoryHeader(),
+        if (selectedCategory != null || canGoBack || canGoForward) fixedCategoryHeader(),
         Expanded(child: ListView(
-          // Recreate the scroll position when moving between hierarchy levels.
-          key: ValueKey((selectedCategory, selectedGroup)),
+          key: ValueKey(_navigationRevision),
+          controller: _scrollController,
           primary: false,
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
           children: [
+            // Keep search first so Ctrl+F works even with hundreds of subgroups.
+            TextField(controller: _searchController, focusNode: _searchFocus,
+              onChanged: (v) => setState(() { selectedIds.clear(); search = v.toLowerCase(); }),
+              decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: selectedCategory == null ? 'Pesquisar em todos os registros...' : 'Pesquisar registros...')),
+            const SizedBox(height: 8),
             if (selectedCategory != null) ...[
               groupControls(),
               const SizedBox(height: 8),
             ],
-            TextFormField(key: ValueKey(selectedCategory), initialValue: search, onChanged: (v) => setState(() { selectedIds.clear(); search = v.toLowerCase(); }),
-              decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: selectedCategory == null ? 'Pesquisar em todos os registros...' : 'Pesquisar registros...')),
-            const SizedBox(height: 8),
             recordControls(),
             if (selecting) selectionControls(),
             if (selectedCategory != null) categoryStatistics(),
@@ -1736,7 +2048,7 @@ class _HomeState extends State<Home> {
                       Card(
                         clipBehavior: Clip.antiAlias,
                         child: InkWell(
-                          onTap: () => setState(() { stopSelection(); selectedCategory = category; selectedGroup = null; search = ''; }),
+                          onTap: () => openCategory(category),
                           child: Padding(
                             padding: const EdgeInsets.all(12),
                             child: Column(
@@ -1767,7 +2079,10 @@ class _HomeState extends State<Home> {
             ]
           ],
         )),
-      ]));
+      ]),
+        ),
+      ),
+    );
   }
 
   bool matchesRecord(Map<String, dynamic> item) {
