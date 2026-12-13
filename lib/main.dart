@@ -322,7 +322,12 @@ class Store {
     if (root is! Map || root['items'] is! List || (root['version'] != 1 && root['version'] != 2)) {
       throw const FormatException('Arquivo de coleção incompatível.');
     }
-    final categoryList = root['version'] == 2 && root['categorias'] is List
+    if (root['version'] == 2 && root['categorias'] is! List) {
+      throw const FormatException('Lista de categorias ausente ou inválida no backup.');
+    }
+    // Version 2 stores the exact category list, including an empty list.
+    // Only the older version 1 format requires implicit default categories.
+    final categoryList = root['version'] == 2
         ? (root['categorias'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList()
         : categories.map(defaultCategory).toList();
     final names = categoryList.map((e) => e['id'].toString()).toSet();
@@ -645,6 +650,44 @@ class _HomeState extends State<Home> {
   void openGroup(String? group) {
     setState(() { selectedGroup = group; stopSelection(); });
   }
+  void goHome() {
+    setState(() {
+      stopSelection();
+      selectedCategory = null;
+      selectedGroup = null;
+      search = '';
+      favoritesOnly = false;
+    });
+  }
+  void goBack() {
+    if (selectedGroup != null) {
+      openGroup(parentOf(categoryGroups(currentCategory), selectedGroup));
+    } else {
+      goHome();
+    }
+  }
+  Widget fixedCategoryHeader() => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+    child: Row(children: [
+      IconButton(
+        tooltip: selectedGroup == null ? 'Voltar à tela inicial' : 'Voltar ao nível anterior',
+        onPressed: goBack,
+        icon: const Icon(Icons.arrow_back),
+      ),
+      Expanded(child: Text(
+        selectedGroup == null ? '${currentCategory['nome']}'
+            : '${currentCategory['nome']} / ${groupLabel(currentCategory, selectedGroup)}',
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+      )),
+      if (selectedGroup != null) IconButton(
+        tooltip: 'Ir para a tela inicial',
+        onPressed: goHome,
+        icon: const Icon(Icons.home_outlined),
+      ),
+    ]),
+  );
   Future<void> manageGroups() async {
     final category = selectedCategory;
     if (category == null || saving) return;
@@ -689,11 +732,6 @@ class _HomeState extends State<Home> {
           ChoiceChip(label: Text('Sem grupo (${records.where((r) => recordGroup(r) == null).length})'), selected: selectedGroup == '', onSelected: (_) => openGroup('')),
         ],
       ]),
-      if (selectedGroup != null && selectedGroup != '') Padding(
-        padding: const EdgeInsets.only(top: 8),
-        child: TextButton.icon(onPressed: () => openGroup(parentOf(groups, selectedGroup)),
-          icon: const Icon(Icons.arrow_upward), label: Text(groupLabel(currentCategory, selectedGroup))),
-      ),
       if (visibleGroups.isNotEmpty) Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: LayoutBuilder(builder: (_, constraints) => Wrap(spacing: 8, runSpacing: 8, children: [
         for (final group in visibleGroups) SizedBox(width: min(190.0, constraints.maxWidth), child: Card(
           color: selectedGroup == group['id'] ? red.withAlpha(65) : null,
@@ -1399,17 +1437,26 @@ class _HomeState extends State<Home> {
       if (!mounted) return;
       final mode = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
         title: const Text('Importar backup?'),
-        content: Text('${imported.length} registro(s) e ${importedCats.length} categoria(s).\n\nMesclar: acrescenta dados sem substituir a coleção atual.\nSubstituir: troca toda a coleção pelo backup.'),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
-          TextButton(onPressed: () => Navigator.pop(ctx, 'replace'), child: const Text('Substituir')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, 'merge'), child: const Text('Mesclar'))]));
+        content: Text('${imported.length} registro(s) e ${importedCats.length} categoria(s).\n\n'
+          'Restaurar backup: substitui toda a coleção e recupera exatamente as categorias do arquivo, inclusive se não houver categorias padrão.\n\n'
+          'Mesclar: acrescenta os dados do arquivo, mantendo as categorias e registros atuais.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          if (items.isEmpty) ...[
+            TextButton(onPressed: () => Navigator.pop(ctx, 'merge'), child: const Text('Mesclar')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, 'replace'), child: const Text('Restaurar backup')),
+          ] else ...[
+            TextButton(onPressed: () => Navigator.pop(ctx, 'replace'), child: const Text('Restaurar backup')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, 'merge'), child: const Text('Mesclar')),
+          ],
+        ]));
       if (!mounted || mode == null || loading || saving) return;
       if (mode == 'replace') {
         final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
-          title: const Text('Substituir coleção?'),
-          content: const Text('Todos os registros e categorias atuais serão substituídos. Exporte um backup antes, se necessário.'),
+          title: const Text('Restaurar backup?'),
+          content: const Text('Todos os registros e categorias atuais serão substituídos pelos do arquivo. Exporte um backup antes, se necessário.'),
           actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Substituir'))]));
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Restaurar'))]));
         if (!mounted || ok != true || loading || saving) return;
       }
       final nextCats = mode == 'replace' ? importedCats : (jsonDecode(jsonEncode(categoryDefs)) as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
@@ -1533,7 +1580,7 @@ class _HomeState extends State<Home> {
         await Store.save(next, stamped);
         if (!mounted) return;
         setState(() {items = next; categoryDefs = stamped; stopSelection(); selectedCategory = null; selectedGroup = null; search = ''; favoritesOnly = false; filters.clear(); sortBy.clear(); descending.clear();});
-        _message(mode == 'merge' ? 'Mesclagem concluída: $added acrescentado(s), $skipped idêntico(s) ignorado(s).' : 'Coleção importada.');
+        _message(mode == 'merge' ? 'Mesclagem concluída: $added acrescentado(s), $skipped idêntico(s) ignorado(s).' : 'Backup restaurado com as categorias do arquivo.');
       } finally { if (mounted) setState(() => saving = false); }
     } catch (e) { _message('Falha ao importar: $e'); }
   }
@@ -1546,7 +1593,7 @@ class _HomeState extends State<Home> {
         title: const Text('Restaurar estado inicial?'),
         content: const Text(
           'Todos os registros, imagens, categorias e campos personalizados '
-          'serão apagados. As cinco categorias originais serão restauradas.\n\n'
+          'serão apagados. Depois, você poderá escolher se deseja recriar as categorias padrão.\n\n'
           'Esta ação não pode ser desfeita. Exporte um backup JSON antes de continuar.',
         ),
         actions: [
@@ -1556,13 +1603,29 @@ class _HomeState extends State<Home> {
       ),
     );
     if (ok != true || !mounted || loading || saving) return;
+    final defaults = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Carregar categorias padrão?'),
+        content: const Text('Deseja começar com Filmes, Séries, Livros, Jogos e Sites?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Não')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Sim')),
+        ],
+      ),
+    );
+    if (defaults == null || !mounted || loading || saving) return;
+    final nextCats = defaults ? categories.map(defaultCategory).toList() : <Map<String, dynamic>>[];
     setState(() => loading = true);
     try {
-      await Store.save([], categories.map(defaultCategory).toList());
+      await Store.save([], nextCats);
       if (!mounted) return;
       setState(() {
         items = [];
-        categoryDefs = categories.map(defaultCategory).toList();
+        categoryDefs = nextCats;
+        stopSelection();
         selectedCategory = null;
         selectedGroup = null;
         search = '';
@@ -1635,75 +1698,75 @@ class _HomeState extends State<Home> {
         if (category != null) _edit(category);
       }),
       ]),
-      body: loading ? const Center(child: CircularProgressIndicator()) : ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 96), children: [
-        if (selectedCategory != null) ...[
-          Row(children: [IconButton(onPressed: () {
-            if (selectedGroup != null) {
-              openGroup(parentOf(categoryGroups(currentCategory), selectedGroup));
-            } else {
-              setState(() {stopSelection(); selectedCategory = null; selectedGroup = null; search = '';});
-            }
-          }, icon: const Icon(Icons.arrow_back)),
-            Expanded(child: Text(categoryDefs.firstWhere((e) => e['id'] == selectedCategory)['nome'].toString(), style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)))]),
-          const SizedBox(height: 12),
-          groupControls(),
-          const SizedBox(height: 8),
-        ],
-        TextField(key: ValueKey(selectedCategory), onChanged: (v) => setState(() { selectedIds.clear(); search = v.toLowerCase(); }),
-          decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: selectedCategory == null ? 'Pesquisar em todos os registros...' : 'Pesquisar registros...')),
-        const SizedBox(height: 8),
-        recordControls(),
-        if (selecting) selectionControls(),
-        if (selectedCategory != null) categoryStatistics(),
-        const SizedBox(height: 18),
-        if (selectedCategory == null && search.trim().isEmpty && !favoritesOnly) ...[
-          categoryOrderControl(),
-          const SizedBox(height: 8),
-          if (visibleCategories.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 64), child: Center(child: Text('Nenhuma categoria com registros visíveis.\nToque em Novo registro ou gerencie suas categorias.', textAlign: TextAlign.center))),
-          LayoutBuilder(
-            builder: (context, constraints) => GridView(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: (constraints.maxWidth / (220 * VisualSettings.cover)).floor().clamp(1, 6).toInt(),
-                mainAxisExtent: 155 * VisualSettings.cover + 35 * VisualSettings.font.value,
-                mainAxisSpacing: 12,
-                crossAxisSpacing: 12,
-              ),
-              children: [
-                for (final category in visibleCategories)
-                  Card(
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () => setState(() { stopSelection(); selectedCategory = category; selectedGroup = null; search = ''; }),
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Expanded(child: CategoryCover(category: categoryDefs.firstWhere((e) => e['id'] == category))),
-                            const SizedBox(height: 8),
-                            Text(categoryDefs.firstWhere((e) => e['id'] == category)['nome'].toString(), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
-                            const SizedBox(height: 5),
-                            Text(
-                              () {
-                                final n = items.where((e) => e['categoria'] == category).length;
-                                return '$n ${n == 1 ? 'registro' : 'registros'}';
-                              }(),
-                              style: const TextStyle(color: silver),
+      body: loading ? const Center(child: CircularProgressIndicator()) : Column(children: [
+        if (selectedCategory != null) fixedCategoryHeader(),
+        Expanded(child: ListView(
+          // Recreate the scroll position when moving between hierarchy levels.
+          key: ValueKey((selectedCategory, selectedGroup)),
+          primary: false,
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+          children: [
+            if (selectedCategory != null) ...[
+              groupControls(),
+              const SizedBox(height: 8),
+            ],
+            TextFormField(key: ValueKey(selectedCategory), initialValue: search, onChanged: (v) => setState(() { selectedIds.clear(); search = v.toLowerCase(); }),
+              decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: selectedCategory == null ? 'Pesquisar em todos os registros...' : 'Pesquisar registros...')),
+            const SizedBox(height: 8),
+            recordControls(),
+            if (selecting) selectionControls(),
+            if (selectedCategory != null) categoryStatistics(),
+            const SizedBox(height: 18),
+            if (selectedCategory == null && search.trim().isEmpty && !favoritesOnly) ...[
+              categoryOrderControl(),
+              const SizedBox(height: 8),
+              if (visibleCategories.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 64), child: Center(child: Text('Nenhuma categoria com registros visíveis.\nToque em Novo registro ou gerencie suas categorias.', textAlign: TextAlign.center))),
+              LayoutBuilder(
+                builder: (context, constraints) => GridView(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: (constraints.maxWidth / (220 * VisualSettings.cover)).floor().clamp(1, 6).toInt(),
+                    mainAxisExtent: 155 * VisualSettings.cover + 35 * VisualSettings.font.value,
+                    mainAxisSpacing: 12,
+                    crossAxisSpacing: 12,
+                  ),
+                  children: [
+                    for (final category in visibleCategories)
+                      Card(
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () => setState(() { stopSelection(); selectedCategory = category; selectedGroup = null; search = ''; }),
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Expanded(child: CategoryCover(category: categoryDefs.firstWhere((e) => e['id'] == category))),
+                                const SizedBox(height: 8),
+                                Text(categoryDefs.firstWhere((e) => e['id'] == category)['nome'].toString(), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
+                                const SizedBox(height: 5),
+                                Text(
+                                  () {
+                                    final n = items.where((e) => e['categoria'] == category).length;
+                                    return '$n ${n == 1 ? 'registro' : 'registros'}';
+                                  }(),
+                                  style: const TextStyle(color: silver),
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ] else ...[
-          recordsView(),
-          if (displayedRecords.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 48), child: Center(child: Text('Nenhum registro encontrado.'))),
-        ]
+                  ],
+                ),
+              ),
+            ] else ...[
+              recordsView(),
+              if (displayedRecords.isEmpty) const Padding(padding: EdgeInsets.symmetric(vertical: 48), child: Center(child: Text('Nenhum registro encontrado.'))),
+            ]
+          ],
+        )),
       ]));
   }
 
