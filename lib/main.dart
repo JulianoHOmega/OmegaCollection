@@ -182,7 +182,15 @@ const categoryIconChoices = <String, IconData>{
   'music_video': Icons.music_video,
   'album': Icons.album,
  };
-IconData chosenCategoryIcon(Map<String, dynamic> category) => categoryIconChoices[category['icone']] ?? categoryIcon('${category['id']}');
+// Copies of standard categories retain their original field schema independently of their ID.
+String categoryBase(Map<String, dynamic> category) {
+  final id = '${category['id'] ?? ''}';
+  if (categories.contains(id)) return id;
+  final base = category['basePadrao'];
+  return categories.contains(base) ? base as String : '';
+}
+
+IconData chosenCategoryIcon(Map<String, dynamic> category) => categoryIconChoices[category['icone']] ?? categoryIcon(categoryBase(category));
 Color chosenCategoryColor(Map<String, dynamic> category) {
   final value = int.tryParse('${category['corIcone'] ?? ''}', radix: 16);
   return value != null && value >= 0 && value <= 0xFFFFFF ? Color(0xFF000000 | value) : red;
@@ -205,7 +213,7 @@ bool fieldVisible(Map<String, dynamic> category, String key) =>
     !(category['camposOcultos'] is List && (category['camposOcultos'] as List).contains(key));
 
 Map<String, String> orderedFieldLabels(Map<String, dynamic> category) {
-  final id = '${category['id']}';
+  final id = categoryBase(category);
   final standard = standardFields(id);
   final labels = <String, String>{
     if (id == 'Sites') 'site': 'Endereço do site' else 'nome': 'Nome',
@@ -311,6 +319,56 @@ class RatingStars extends StatelessWidget {
   ]);
 }
 
+// Scope exports include only the relevant group tree; retain ancestors of subgroups.
+Map<String, dynamic> scopedCategory(Map<String, dynamic> category,
+    List<Map<String, dynamic>> records, String kind, {String? groupId}) {
+  if (kind == 'categoria') return {...category};
+  if (kind == 'modelo') {
+    // A shared model contains the schema and appearance, but no personal images or group names.
+    return {...category}..remove('grupos')..remove('capaBase64')..remove('alteradoEm');
+  }
+  final groups = categoryGroups(category);
+  final keep = <String>{};
+  void include(String? id) {
+    if (id == null || id.isEmpty || !keep.add(id)) return;
+    final parent = parentOf(groups, id);
+    if (parent != null) keep.add(parent);
+  }
+  for (final record in records) {
+    include(recordGroup(record));
+  }
+  if (kind == 'grupo' && groupId != null && groupId.isNotEmpty) {
+    include(groupId);
+    for (final child in groupChildren(groups, groupId)) {
+      include(child['id'] as String);
+    }
+  }
+  return categoryWithGroups(category, groups.where((g) => keep.contains(g['id'])).toList());
+}
+
+String uniqueCategoryName(String original, List<Map<String, dynamic>> defs, {String? except}) {
+  final names = defs.where((d) => d['id'] != except)
+      .map((d) => '${d['nome']}'.trim().toLowerCase()).toSet();
+  var result = original.trim();
+  if (result.isEmpty) result = 'Categoria importada';
+  final base = result;
+  var i = 2;
+  while (names.contains(result.toLowerCase())) {
+    result = '$base ($i)';
+    i++;
+  }
+  return result;
+}
+
+// Change the ID without changing the built-in record schema.
+Map<String, dynamic> categoryIdentity(Map<String, dynamic> source, String id, String name) {
+  final base = categoryBase(source);
+  final copy = {...source, 'id': id, 'nome': name, 'padrao': categories.contains(id)};
+  copy.remove('basePadrao');
+  if (base.isNotEmpty && id != base) copy['basePadrao'] = base;
+  return copy;
+}
+
 class Store {
   static Future<File> get file async {
     final dir = await getApplicationSupportDirectory();
@@ -318,19 +376,28 @@ class Store {
     final id = Profiles.active?['id'];
     return File('${dir.path}${Platform.pathSeparator}${id == null ? 'omega_collection.json' : 'perfil_$id.json'}');
   }
-  static Map<String, dynamic> decode(String source) {
+  static Map<String, dynamic> decode(String source, {bool allowPartial = false}) {
     final root = jsonDecode(source);
-    if (root is! Map || root['items'] is! List || (root['version'] != 1 && root['version'] != 2)) {
+    if (root is! Map || root['items'] is! List ||
+        (root['version'] != 1 && root['version'] != 2 && !(allowPartial && root['version'] == 3))) {
       throw const FormatException('Arquivo de coleção incompatível.');
     }
-    if (root['version'] == 2 && root['categorias'] is! List) {
+    if (root['version'] != 1 && root['categorias'] is! List) {
       throw const FormatException('Lista de categorias ausente ou inválida no backup.');
     }
     // Version 2 stores the exact category list, including an empty list.
     // Only the older version 1 format requires implicit default categories.
-    final categoryList = root['version'] == 2
+    final categoryList = root['version'] != 1
         ? (root['categorias'] as List).map((e) => Map<String, dynamic>.from(e as Map)).toList()
         : categories.map(defaultCategory).toList();
+    final partial = root['version'] == 3;
+    final kind = partial ? root['tipoExportacao'] : null;
+    if (partial && (!['categoria', 'grupo', 'selecionados', 'modelo'].contains(kind) ||
+        categoryList.isEmpty || (kind != 'selecionados' && categoryList.length != 1) ||
+        (kind == 'modelo' && (root['items'] as List).isNotEmpty) ||
+        (kind == 'selecionados' && (root['items'] as List).isEmpty))) {
+      throw const FormatException('Exportação parcial inválida.');
+    }
     final names = categoryList.map((e) => e['id'].toString()).toSet();
     if (categoryList.any((c) => c['id'] is! String || c['nome'] is! String || c['campos'] is! List) || names.length != categoryList.length) {
       throw const FormatException('Categorias inválidas no backup.');
@@ -340,6 +407,14 @@ class Store {
       return Map<String, dynamic>.from(e);
     }).toList();
     for (final c in categoryList) {
+      if (c['basePadrao'] != null && !categories.contains(c['basePadrao'])) {
+        throw const FormatException('Modelo de categoria inválido.');
+      }
+      final fields = c['campos'] as List;
+      if (fields.any((f) => f is! Map || f['id'] is! String || f['nome'] is! String || f['tipo'] is! String) ||
+          fields.map((f) => f['id']).toSet().length != fields.length) {
+        throw const FormatException('Campos personalizados inválidos.');
+      }
       final groups = categoryGroups(c);
       final raw = c['grupos'];
       if (raw != null && (raw is! List || raw.length != groups.length ||
@@ -359,10 +434,15 @@ class Store {
         if (!valid.contains(recordGroup(record))) record.remove('grupoId');
       }
     }
-    return {'version': 2, 'items': items, 'categorias': categoryList};
+    return {'version': partial ? 3 : 2, 'items': items, 'categorias': categoryList, if (partial) 'tipoExportacao': kind};
   }
   static String encode(List<Map<String, dynamic>> items, List<Map<String, dynamic>> cats) =>
       const JsonEncoder.withIndent('  ').convert({'version': 2, 'categorias': cats, 'items': items});
+  static String encodePartial(String kind, List<Map<String, dynamic>> records,
+      List<Map<String, dynamic>> defs) =>
+      const JsonEncoder.withIndent('  ').convert({
+        'version': 3, 'tipoExportacao': kind, 'categorias': defs, 'items': records,
+      });
   static Future<Map<String, dynamic>> load() async {
     final f = await file;
     if (!await f.exists()) return {'items': <Map<String, dynamic>>[], 'categorias': categories.map(defaultCategory).toList()};
@@ -962,6 +1042,7 @@ class _HomeState extends State<Home> {
         onPressed: goForward,
         icon: const Icon(Icons.arrow_forward),
       ),
+      if (selectedCategory != null) _categoryExportMenu(),
       if (selectedCategory != null) IconButton(
         tooltip: 'Ir para a tela inicial',
         onPressed: goHome,
@@ -1039,8 +1120,8 @@ class _HomeState extends State<Home> {
     final def = categoryDefs.firstWhere((c) => c['id'] == category);
     return {
       if (!numeric) 'nome': 'Nome',
-      if (!numeric && category == 'Sites') 'site': 'Endereço',
-      for (final e in standardFields(category).entries)
+      if (!numeric && categoryBase(def) == 'Sites') 'site': 'Endereço',
+      for (final e in standardFields(categoryBase(def)).entries)
         if (fieldVisible(def, e.key) && e.key != 'capaBase64' && (!numeric || ['ano', 'preco', 'avaliacao'].contains(e.key))) e.key: e.value,
       for (final f in def['campos'] as List)
         if (f['tipo'] != 'Imagem' && (!numeric || ['Número', 'Dinheiro', 'Avaliação'].contains(f['tipo']))) 'custom:${f['id']}': '${f['nome']}',
@@ -1130,6 +1211,10 @@ class _HomeState extends State<Home> {
     if (saving) return;
     final ids = displayedRecords.map((e) => '${e['id']}').where(selectedIds.contains).toSet();
     if (ids.isEmpty) return;
+    if (action == 'export') {
+      await _exportPartial('selecionados', ids: ids);
+      return;
+    }
     if (action == 'move' && selectedCategory != null) {
       await moveRecords(selectedCategory!, ids);
       return;
@@ -1161,12 +1246,12 @@ class _HomeState extends State<Home> {
       Text('$count selecionados'),
       TextButton(onPressed: saving ? null : () => setState(() => selectedIds.addAll(visible)), child: const Text('Selecionar todos')),
       TextButton(onPressed: saving ? null : () => setState(() { for (final id in visible) { if (!selectedIds.add(id)) selectedIds.remove(id); } }), child: const Text('Inverter seleção')),
-      PopupMenuButton<String>(enabled: count > 0 && !saving, onSelected: bulkAction, itemBuilder: (_) => [const PopupMenuItem(value: 'favorite', child: Text('Marcar favoritos')), const PopupMenuItem(value: 'unfavorite', child: Text('Desmarcar favoritos')), const PopupMenuItem(value: 'duplicate', child: Text('Duplicar selecionados')), if (selectedCategory != null && categoryGroups(currentCategory).isNotEmpty) const PopupMenuItem(value: 'move', child: Text('Mover para grupo')), const PopupMenuItem(value: 'delete', child: Text('Excluir selecionados'))], child: const Padding(padding: EdgeInsets.all(8), child: Text('Ações em massa'))),
+      PopupMenuButton<String>(enabled: count > 0 && !saving, onSelected: bulkAction, itemBuilder: (_) => [const PopupMenuItem(value: 'favorite', child: Text('Marcar favoritos')), const PopupMenuItem(value: 'unfavorite', child: Text('Desmarcar favoritos')), const PopupMenuItem(value: 'duplicate', child: Text('Duplicar selecionados')), const PopupMenuItem(value: 'export', child: Text('Exportar selecionados (JSON)')), if (selectedCategory != null && categoryGroups(currentCategory).isNotEmpty) const PopupMenuItem(value: 'move', child: Text('Mover para grupo')), const PopupMenuItem(value: 'delete', child: Text('Excluir selecionados'))], child: const Padding(padding: EdgeInsets.all(8), child: Text('Ações em massa'))),
       TextButton(onPressed: saving ? null : () => setState(stopSelection), child: const Text('Cancelar')),
     ]);
   }
   Map<String, String> statisticTypes(Map<String, dynamic> def) {
-    final id = '${def['id']}';
+    final id = categoryBase(def);
     return {
       if (id == 'Sites') 'site': 'Link' else 'nome': 'Texto',
       for (final e in standardFields(id).entries)
@@ -1388,7 +1473,7 @@ class _HomeState extends State<Home> {
   Widget recordActions(Map<String, dynamic> item) {
     if (selecting) return Checkbox(value: selectedIds.contains('${item['id']}'), onChanged: saving ? null : (_) => selectRecord(item));
     final category = '${item['categoria']}';
-    final site = category == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty;
+    final site = categoryBase(categoryDefs.firstWhere((c) => c['id'] == category)) == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty;
     return Row(mainAxisSize: MainAxisSize.min, children: [
         IconButton(tooltip: item['favorito'] == true ? 'Remover dos favoritos' : 'Adicionar aos favoritos', icon: Icon(item['favorito'] == true ? Icons.favorite : Icons.favorite_border, color: red), onPressed: saving ? null : () => toggleFavorite(item)),
         PopupMenuButton<String>(enabled: !saving, onSelected: (choice) {
@@ -1403,7 +1488,7 @@ class _HomeState extends State<Home> {
   Widget recordCard(Map<String, dynamic> item) {
     final category = '${item['categoria']}';
     final def = categoryDefs.firstWhere((c) => c['id'] == category);
-    final site = category == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty;
+    final site = categoryBase(def) == 'Sites' && '${item['site'] ?? ''}'.trim().isNotEmpty;
     return Card(child: ListTile(
       minTileHeight: 54 * VisualSettings.cover + 16,
       leading: CoverImage(base64Value: fieldVisible(def, 'capaBase64') ? '${item['capaBase64'] ?? ''}' : '', size: 54 * VisualSettings.cover),
@@ -1422,7 +1507,8 @@ class _HomeState extends State<Home> {
   List<List<Map<String, dynamic>>> duplicateGroups() {
     final groups = <String, List<Map<String, dynamic>>>{};
     for (final item in items) {
-      final raw = '${item[item['categoria'] == 'Sites' ? 'site' : 'nome'] ?? ''}';
+      final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria']);
+      final raw = '${item[categoryBase(def) == 'Sites' ? 'site' : 'nome'] ?? ''}';
       final name = duplicateKey(raw);
       if (name.isEmpty) continue;
       final key = jsonEncode([item['categoria'], name]);
@@ -1487,7 +1573,7 @@ class _HomeState extends State<Home> {
       final category = '${item['categoria']}';
       counts.update(category, (n) => n + 1, ifAbsent: () => 1);
       final def = categoryDefs.firstWhere((c) => c['id'] == category);
-      if (standardFields(category).containsKey('avaliacao') && fieldVisible(def, 'avaliacao')) addRating(item['avaliacao']);
+      if (standardFields(categoryBase(def)).containsKey('avaliacao') && fieldVisible(def, 'avaliacao')) addRating(item['avaliacao']);
       for (final f in def['campos'] as List) {
         final value = fieldValue(item, 'custom:${f['id']}');
         if (f['tipo'] == 'Avaliação') addRating(value);
@@ -1685,10 +1771,15 @@ class _HomeState extends State<Home> {
         TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Excluir'))]));
     if (ok == true) await _persist(items.where((e) => e['id'] != item['id']).toList());
   }
-  Future<void> _export() async {
+  Future<void> _saveExport(String json, String fileName, String dialogTitle, String success) async {
+    if (loading || saving) return;
+    setState(() => saving = true);
     try {
-      final bytes = utf8.encode(Store.encode(items, categoryDefs));
-      final result = await FilePicker.platform.saveFile(dialogTitle: 'Exportar coleção', fileName: Profiles.backupName, type: FileType.custom, allowedExtensions: ['json'], bytes: Uint8List.fromList(bytes));
+      final bytes = utf8.encode(json);
+      final result = await FilePicker.platform.saveFile(
+        dialogTitle: dialogTitle, fileName: fileName, type: FileType.custom,
+        allowedExtensions: ['json'], bytes: Uint8List.fromList(bytes),
+      );
       if (result == null) return;
       if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
         final path = result.toLowerCase().endsWith('.json') ? result : '$result.json';
@@ -1698,9 +1789,111 @@ class _HomeState extends State<Home> {
           throw const FileSystemException('Backup incompleto.');
         }
       }
-      _message('Backup exportado.');
-    } catch (e) { _message('Falha ao exportar: $e'); }
+      _message(success);
+    } catch (e) {
+      _message('Falha ao exportar: $e');
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
   }
+
+  Future<void> _export() async {
+    if (loading || saving) return;
+    try {
+      await _saveExport(Store.encode(items, categoryDefs), Profiles.backupName,
+          'Exportar coleção', 'Backup completo exportado.');
+    } catch (e) {
+      _message('Falha ao exportar: $e');
+    }
+  }
+
+  String _exportSlug(String name) {
+    final slug = categorySortName(name).replaceAll(RegExp(r'[^a-z0-9_-]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return slug.isEmpty ? 'categoria' : slug;
+  }
+
+  Future<void> _exportPartial(String kind, {String? category, String? groupId, Set<String>? ids}) async {
+    if (loading || saving) return;
+    try {
+      final defs = <Map<String, dynamic>>[];
+      final records = <Map<String, dynamic>>[];
+      var name = 'selecionados';
+      if (kind == 'selecionados') {
+        if (ids == null || ids.isEmpty) return;
+        records.addAll(items.where((r) => ids.contains('${r['id']}')));
+        if (records.isEmpty) return;
+        final used = records.map((r) => r['categoria']).toSet();
+        for (final def in categoryDefs.where((c) => used.contains(c['id']))) {
+          defs.add(scopedCategory(def, records.where((r) => r['categoria'] == def['id']).toList(), kind));
+        }
+        if (defs.length == 1) {
+          name = '${_exportSlug(defs.first['nome'].toString())}-selecionados';
+        }
+      } else {
+        final def = categoryDefs.firstWhere((c) => c['id'] == category);
+        name = _exportSlug('${def['nome']}');
+        final groups = categoryGroups(def);
+        if (kind == 'grupo') {
+          if (groupId == null || (groupId.isNotEmpty && !groups.any((g) => g['id'] == groupId))) return;
+          name = '$name-${_exportSlug(groupLabel(def, groupId))}';
+        }
+        if (kind == 'modelo') {
+          name = '$name-modelo';
+        } else {
+          records.addAll(items.where((r) => r['categoria'] == category &&
+              (kind != 'grupo' || groupContains(groups, groupId, recordGroup(r)))));
+        }
+        defs.add(scopedCategory(def, records, kind, groupId: groupId));
+      }
+      final json = Store.encodePartial(kind, records, defs);
+      await _saveExport(json, 'OmegaCollection-$name.json', 'Exportar JSON',
+          kind == 'modelo' ? 'Modelo exportado, sem registros.' : '${records.length} registro(s) exportado(s).');
+    } catch (e) {
+      _message('Falha ao exportar: $e');
+    }
+  }
+
+  Future<void> _chooseExportCategory() async {
+    if (loading || saving || categoryDefs.isEmpty) return;
+    final category = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(
+      child: ListView(shrinkWrap: true, children: [
+        const ListTile(title: Text('Escolha a categoria para exportar')),
+        for (final def in categoryDefs)
+          ListTile(
+            leading: Icon(chosenCategoryIcon(def), color: chosenCategoryColor(def)),
+            title: Text('${def['nome']}'),
+            subtitle: Text('${items.where((r) => r['categoria'] == def['id']).length} registro(s)${def['oculta'] == true ? ' · Oculta' : ''}'),
+            onTap: () => Navigator.pop(ctx, def['id'] as String),
+          ),
+      ]),
+    ));
+    if (!mounted || category == null || loading || saving) return;
+    final kind = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Exportar categoria'),
+      content: const Text('Exporte todos os registros, grupos e campos ou apenas o modelo de campos, sem registros, grupos e imagens pessoais.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+        TextButton(onPressed: () => Navigator.pop(ctx, 'modelo'), child: const Text('Modelo')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, 'categoria'), child: const Text('Categoria completa')),
+      ],
+    ));
+    if (mounted && kind != null) await _exportPartial(kind, category: category);
+  }
+
+  Widget _categoryExportMenu() => PopupMenuButton<String>(
+    enabled: !saving,
+    tooltip: 'Exportar JSON',
+    icon: const Icon(Icons.file_upload_outlined),
+    onSelected: (kind) => _exportPartial(kind, category: selectedCategory, groupId: selectedGroup),
+    itemBuilder: (_) => [
+      const PopupMenuItem(value: 'categoria', child: Text('Exportar categoria')),
+      if (selectedGroup != null)
+        PopupMenuItem(value: 'grupo', child: Text(selectedGroup == '' ? 'Exportar registros sem grupo' : 'Exportar grupo')),
+      const PopupMenuItem(value: 'modelo', child: Text('Exportar modelo (sem registros)')),
+    ],
+  );
+
   String mergeKey(dynamic value) {
     dynamic canonical(dynamic v) {
       if (v is Map) {
@@ -1715,6 +1908,53 @@ class _HomeState extends State<Home> {
   String recordMergeKey(Map<String, dynamic> record) => mergeKey(
     Map<String, dynamic>.from(record)..remove('id')..remove('criadoEm')..remove('favorito'));
 
+  Map<String, dynamic>? _matchingCategory(Map<String, dynamic> incoming, List<Map<String, dynamic>> defs) {
+    final base = categoryBase(incoming);
+    final sameBase = defs.where((c) => categoryBase(c) == base);
+    for (final c in sameBase) {
+      if (c['id'] == incoming['id']) return c;
+    }
+    for (final c in sameBase) {
+      if ('${c['nome']}'.trim().toLowerCase() == '${incoming['nome']}'.trim().toLowerCase()) return c;
+    }
+    return null;
+  }
+
+  Future<String?> _choosePartialImport(String kind, List<Map<String, dynamic>> defs,
+      List<Map<String, dynamic>> records, Map<String, dynamic>? target) {
+    final description = {'categoria': 'Categoria', 'grupo': 'Grupo',
+      'selecionados': 'Registros selecionados', 'modelo': 'Modelo de categoria'}[kind]!;
+    return showDialog<String>(context: context, builder: (ctx) => AlertDialog(
+      title: Text('Importar: $description'),
+      content: SizedBox(width: 430, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text('${defs.map((c) => c['nome']).join(', ')}\n${records.length} registro(s).'),
+        const SizedBox(height: 12),
+        const Text('Somente as categorias deste arquivo serão afetadas.'),
+        const Divider(),
+        ListTile(
+          leading: const Icon(Icons.merge_type),
+          title: const Text('Mesclar'),
+          subtitle: const Text('Acrescentar registros e campos às categorias correspondentes, sem apagar os dados atuais. Criar as que não existirem.'),
+          onTap: () => Navigator.pop(ctx, 'merge'),
+        ),
+        ListTile(
+          leading: const Icon(Icons.create_new_folder_outlined),
+          title: Text(defs.length == 1 ? 'Importar como nova categoria' : 'Importar como novas categorias'),
+          subtitle: const Text('Criar cópias independentes, preservando as categorias existentes.'),
+          onTap: () => Navigator.pop(ctx, 'newCategory'),
+        ),
+        if (kind == 'categoria' && target != null)
+          ListTile(
+            leading: const Icon(Icons.swap_horiz, color: red),
+            title: Text('Substituir: ${target['nome']}'),
+            subtitle: const Text('Substituir somente esta categoria e seus registros.'),
+            onTap: () => Navigator.pop(ctx, 'replaceCategory'),
+          ),
+      ]))),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar'))],
+    ));
+  }
+
   Future<void> _import() async {
     if (loading || saving) return;
     try {
@@ -1723,11 +1963,15 @@ class _HomeState extends State<Home> {
       final p = picked.files.single;
       final bytes = p.bytes ?? (p.path != null ? await File(p.path!).readAsBytes() : null);
       if (bytes == null) throw const FormatException('Não foi possível ler o arquivo.');
-      final decoded = Store.decode(utf8.decode(bytes));
+      final decoded = Store.decode(utf8.decode(bytes), allowPartial: true);
       final imported = List<Map<String, dynamic>>.from(decoded['items']);
       final importedCats = List<Map<String, dynamic>>.from(decoded['categorias']);
       if (!mounted) return;
-      final mode = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
+      final kind = decoded['tipoExportacao'] as String?;
+      final target = kind == 'categoria' ? _matchingCategory(importedCats.single, categoryDefs) : null;
+      final mode = kind != null
+          ? await _choosePartialImport(kind, importedCats, imported, target)
+          : await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
         title: const Text('Importar backup?'),
         content: Text('${imported.length} registro(s) e ${importedCats.length} categoria(s).\n\n'
           'Restaurar backup: substitui toda a coleção e recupera exatamente as categorias do arquivo, inclusive se não houver categorias padrão.\n\n'
@@ -1743,6 +1987,8 @@ class _HomeState extends State<Home> {
           ],
         ]));
       if (!mounted || mode == null || loading || saving) return;
+      // Partial files can never reach the whole-collection restoration branch.
+      if (kind != null && !['merge', 'newCategory', 'replaceCategory'].contains(mode)) return;
       if (mode == 'replace') {
         final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
           title: const Text('Restaurar backup?'),
@@ -1751,18 +1997,69 @@ class _HomeState extends State<Home> {
             FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Restaurar'))]));
         if (!mounted || ok != true || loading || saving) return;
       }
+      if (mode == 'replaceCategory') {
+        if (kind != 'categoria' || target == null) return;
+        final count = items.where((r) => r['categoria'] == target['id']).length;
+        final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+          title: Text('Substituir ${target['nome']}?'),
+          content: Text('Os $count registro(s), campos, grupos e configurações atuais desta categoria serão substituídos pelos do arquivo. As demais categorias serão mantidas.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Substituir categoria')),
+          ],
+        ));
+        if (!mounted || ok != true || loading || saving) return;
+      }
       final nextCats = mode == 'replace' ? importedCats : (jsonDecode(jsonEncode(categoryDefs)) as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
       final next = mode == 'replace' ? imported : [...items];
       var added = 0, skipped = 0;
-      if (mode == 'merge') {
-        final usedCats = nextCats.map((c) => '${c['id']}').toSet();
-        final usedRecords = next.map((r) => '${r['id']}').toSet();
-        var serial = DateTime.now().microsecondsSinceEpoch;
-        String fresh(Set<String> used, [String prefix = '']) {
-          String id;
-          do { id = '$prefix${serial++}'; } while (!used.add(id));
-          return id;
+      final usedCats = nextCats.map((c) => '${c['id']}').toSet();
+      final usedRecords = next.map((r) => '${r['id']}').toSet();
+      var serial = DateTime.now().microsecondsSinceEpoch;
+      String fresh(Set<String> used, [String prefix = '']) {
+        String id;
+        do { id = '$prefix${serial++}'; } while (!used.add(id));
+        return id;
+      }
+      void addImportedRecord(Map<String, dynamic> record) {
+        final copy = {...record};
+        final id = '${copy['id'] ?? ''}';
+        if (id.isEmpty || !usedRecords.add(id)) {
+          // Legacy records derive their creation time from their original ID.
+          if (copy['criadoEm'] == null && int.tryParse(id) != null) {
+            copy['criadoEm'] = creationDate(copy).toUtc().toIso8601String();
+          }
+          copy['id'] = fresh(usedRecords);
         }
+        next.add(copy);
+        added++;
+      }
+      if (mode == 'newCategory') {
+        final remap = <String, String>{};
+        for (final incoming in importedCats) {
+          final id = fresh(usedCats, 'custom_');
+          remap['${incoming['id']}'] = id;
+          final copy = categoryIdentity(incoming, id, uniqueCategoryName('${incoming['nome']}', nextCats));
+          copy['oculta'] = false;
+          nextCats.add(copy);
+        }
+        for (final record in imported) {
+          addImportedRecord({...record, 'categoria': remap['${record['categoria']}']!});
+        }
+      } else if (mode == 'replaceCategory') {
+        final id = target!['id'] as String;
+        final index = nextCats.indexWhere((c) => c['id'] == id);
+        if (index < 0) throw const FormatException('Categoria de destino não encontrada.');
+        nextCats[index] = categoryIdentity(importedCats.single, id,
+            uniqueCategoryName('${importedCats.single['nome']}', nextCats, except: id));
+        next.removeWhere((r) => r['categoria'] == id);
+        usedRecords
+          ..clear()
+          ..addAll(next.map((r) => '${r['id']}'));
+        for (final record in imported) {
+          addImportedRecord({...record, 'categoria': id});
+        }
+      } else if (mode == 'merge') {
         final catMap = <String, String>{};
         final fieldMaps = <String, Map<String, String>>{};
         final groupMaps = <String, Map<String, String>>{};
@@ -1772,18 +2069,14 @@ class _HomeState extends State<Home> {
           fieldMaps[oldId] = fields;
           final groups = <String, String>{};
           groupMaps[oldId] = groups;
-          final candidates = nextCats.where((c) => c['id'] == oldId && (categories.contains(oldId) || c['nome'] == incoming['nome'])).toList();
-          if (candidates.isEmpty && !categories.contains(oldId)) {
-            candidates.addAll(nextCats.where((c) => !categories.contains('${c['id']}') && c['nome'] == incoming['nome']));
-          }
-          if (candidates.isEmpty) {
+          final target = _matchingCategory(incoming, nextCats);
+          if (target == null) {
             final id = usedCats.add(oldId) ? oldId : fresh(usedCats, 'custom_');
             catMap[oldId] = id;
-            nextCats.add({...incoming, 'id': id});
+            nextCats.add(categoryIdentity(incoming, id, uniqueCategoryName('${incoming['nome']}', nextCats)));
             for (final g in categoryGroups(incoming)) { groups['${g['id']}'] = '${g['id']}'; }
             continue;
           }
-          final target = candidates.first;
           catMap[oldId] = '${target['id']}';
           final targetFields = (target['campos'] as List).map((f) => Map<String, dynamic>.from(f as Map)).toList();
           final usedFields = targetFields.map((f) => '${f['id']}').toSet();
@@ -1859,21 +2152,23 @@ class _HomeState extends State<Home> {
             record['personalizados'] = {for (final e in values.entries) mapping['${e.key}'] ?? '${e.key}': e.value};
           }
           if (!keys.add(recordMergeKey(record))) { skipped++; continue; }
-          final id = '${record['id'] ?? ''}';
-          if (id.isEmpty || !usedRecords.add(id)) record['id'] = fresh(usedRecords);
-          next.add(record);
-          added++;
+          addImportedRecord(record);
         }
       }
       setState(() => saving = true);
       try {
-        // Replacing restores the backup's dates; merging counts as a local change.
-        final stamped = mode == 'merge' ? stampCategoryChanges(next, nextCats) : nextCats;
+        // Only a complete restoration preserves backup dates; partial imports are local changes.
+        final stamped = mode == 'replace' ? nextCats : stampCategoryChanges(next, nextCats);
         await Store.save(next, stamped);
         if (!mounted) return;
         setState(() {items = next; categoryDefs = stamped; filters.clear(); sortBy.clear(); descending.clear();});
         _clearNavigation();
-        _message(mode == 'merge' ? 'Mesclagem concluída: $added acrescentado(s), $skipped idêntico(s) ignorado(s).' : 'Backup restaurado com as categorias do arquivo.');
+        _message(switch (mode) {
+          'merge' => 'Mesclagem concluída: $added acrescentado(s), $skipped idêntico(s) ignorado(s).',
+          'newCategory' => '${importedCats.length} nova(s) categoria(s), $added registro(s) importado(s).',
+          'replaceCategory' => 'Categoria substituída: $added registro(s) importado(s).',
+          _ => 'Backup restaurado com as categorias do arquivo.',
+        });
       } finally { if (mounted) setState(() => saving = false); }
     } catch (e) { _message('Falha ao importar: $e'); }
   }
@@ -1988,7 +2283,8 @@ class _HomeState extends State<Home> {
         ListTile(leading: const Icon(Icons.tune, color: red), title: const Text('Personalização visual'), onTap: loading || saving ? null : () { Navigator.pop(context); showVisualSettings(); }),
         ListTile(leading: const Icon(Icons.bar_chart, color: red), title: const Text('Estatísticas'), onTap: loading || saving ? null : () { Navigator.pop(context); showStatistics(); }),
         ListTile(leading: const Icon(Icons.find_in_page_outlined, color: red), title: const Text('Verificar duplicados'), onTap: loading || saving ? null : () { Navigator.pop(context); showDuplicates(); }),
-        ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _export();}),
+        ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar JSON (backup completo)', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _export();}),
+        ListTile(leading: const Icon(Icons.file_upload_outlined, color: red), title: const Text('Exportar categoria ou modelo'), onTap: loading || saving || categoryDefs.isEmpty ? null : () {Navigator.pop(context); _chooseExportCategory();}),
         ListTile(leading: const Icon(Icons.file_download_outlined, color: red), title: const Text('Importar JSON', style: TextStyle(color: red)), onTap: loading || saving ? null : () {Navigator.pop(context); _import();}),
         const Divider(),
         ListTile(
@@ -2132,7 +2428,7 @@ class _HomeState extends State<Home> {
     final description = [if (recordGroup(item) != null) groupLabel(def, recordGroup(item)), _subtitle(item)].where((v) => v.isNotEmpty).join(' · ');
     return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
       Text(global ? '${def['nome']} · $description' : description, maxLines: 2, overflow: TextOverflow.ellipsis),
-      if (standardFields('${item['categoria']}').containsKey('avaliacao') && fieldVisible(def, 'avaliacao') && rating > 0)
+      if (standardFields(categoryBase(def)).containsKey('avaliacao') && fieldVisible(def, 'avaliacao') && rating > 0)
         RatingStars(value: rating),
       for (final f in (def['campos'] as List))
         if (f['tipo'] == 'Avaliação' && custom is Map && ratingValue(custom[f['id']]) > 0)
@@ -2141,9 +2437,9 @@ class _HomeState extends State<Home> {
   }
   String _subtitle(Map<String, dynamic> item) {
     final def = categoryDefs.firstWhere((c) => c['id'] == item['categoria'], orElse: () => <String, dynamic>{});
-    if (item['categoria'] == 'Sites') return [if (fieldVisible(def, 'descricao')) '${item['descricao'] ?? ''}', ...textualCustomValues(item)].where((v) => v.isNotEmpty).join(' · ');
+    if (categoryBase(def) == 'Sites') return [if (fieldVisible(def, 'descricao')) '${item['descricao'] ?? ''}', ...textualCustomValues(item)].where((v) => v.isNotEmpty).join(' · ');
     final parts = ['autor', 'ano', 'formato', 'preco', 'situacao', 'colecao'].where((k) => fieldVisible(def, k)).map((k) => '${item[k] ?? ''}').where((v) => v.isNotEmpty).toList();
-    if (item['categoria'] == 'Séries' && fieldVisible(def, 'temporadas')) parts.insert(0, '${(item['temporadas'] as List? ?? []).length} temporada(s)');
+    if (categoryBase(def) == 'Séries' && fieldVisible(def, 'temporadas')) parts.insert(0, '${(item['temporadas'] as List? ?? []).length} temporada(s)');
     parts.addAll(textualCustomValues(item).where((v) => v.isNotEmpty));
     return parts.join(' · ');
   }
@@ -2340,7 +2636,8 @@ class _EditorState extends State<Editor> {
     } catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Não foi possível selecionar a capa: $e'))); }
   }
   bool showField(String key) => fieldVisible(widget.definition, key);
-  bool get isBuiltin => categories.contains(widget.category);
+  String get base => categoryBase(widget.definition);
+  bool get isBuiltin => base.isNotEmpty;
   final keys = ['nome', 'ano', 'autor', 'preco', 'site', 'descricao', 'colecao', 'observacoes'];
   @override void initState() {
     super.initState(); final old = widget.existing ?? {};
@@ -2575,7 +2872,7 @@ class _EditorState extends State<Editor> {
         return;
       }
     }
-    final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.key == 'preco' && widget.category == 'Jogos' ? moneyValue('preco', e.value) : e.value.text.trim()};
+    final values = {for (final e in fields.entries) if (isBuiltin || e.key == 'nome' || e.value.text.trim().isNotEmpty) e.key: e.key == 'preco' && base == 'Jogos' ? moneyValue('preco', e.value) : e.value.text.trim()};
     final personalized = <String, dynamic>{for (final f in customFields) f['id'].toString(): f['tipo'] == 'Seleção múltipla' ? multipleValues[f['id'].toString()] : f['tipo'] == 'Caixa de seleção' ? checkValues[f['id'].toString()] : f['tipo'] == 'Tabela' ? customTables[f['id'].toString()] : f['tipo'] == 'Avaliação' ? ratingValue(customSelections[f['id'].toString()]) : f['tipo'] == 'Dinheiro' ? moneyValue(f['id'].toString(), customControllers[f['id'].toString()]!) : f['tipo'] == 'Seleção' || f['tipo'] == 'Sim/Não' || f['tipo'] == 'Imagem' ? (customSelections[f['id'].toString()] ?? '') : (customControllers[f['id'].toString()]?.text.trim() ?? '')};
     final hasText = values.values.any((v) => v.isNotEmpty) || personalized.values.any((v) => v is List ? v.isNotEmpty : v is Map ? tableFilled(v) : v is int ? v > 0 : v != null && v.toString().isNotEmpty);
     if (!hasText && formato.isEmpty && ratingValue(avaliacao) == 0 && situacao.isEmpty && seasons.isEmpty && capaBase64.isEmpty) {
@@ -2583,11 +2880,11 @@ class _EditorState extends State<Editor> {
     }
     final record = <String, dynamic>{'id': widget.existing?['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(), 'categoria': widget.category, ...values, 'personalizados': personalized,
       if (capaBase64.isNotEmpty) 'capaBase64': capaBase64,
-      if ((isBuiltin && widget.category != 'Sites') || (!isBuiltin && formato.isNotEmpty)) 'formato': formato,
-      if (isBuiltin && widget.category != 'Sites') 'avaliacao': ratingValue(avaliacao),
-      if (widget.category == 'Jogos' && (widget.existing?['avaliacao'] == 'Bom' || widget.existing?['avaliacao'] == 'Ruim' || widget.existing?['avaliacaoAnterior'] != null)) 'avaliacaoAnterior': widget.existing?['avaliacaoAnterior'] ?? widget.existing?['avaliacao'] ?? avaliacao,
-      if (widget.category == 'Jogos') 'situacao': situacao,
-      if (widget.category == 'Séries') 'temporadas': seasons};
+      if ((isBuiltin && base != 'Sites') || (!isBuiltin && formato.isNotEmpty)) 'formato': formato,
+      if (isBuiltin && base != 'Sites') 'avaliacao': ratingValue(avaliacao),
+      if (base == 'Jogos' && (widget.existing?['avaliacao'] == 'Bom' || widget.existing?['avaliacao'] == 'Ruim' || widget.existing?['avaliacaoAnterior'] != null)) 'avaliacaoAnterior': widget.existing?['avaliacaoAnterior'] ?? widget.existing?['avaliacao'] ?? avaliacao,
+      if (base == 'Jogos') 'situacao': situacao,
+      if (base == 'Séries') 'temporadas': seasons};
     final parent = parentOf([...categoryGroups(widget.definition), ...pendingGroups], groupId);
     Navigator.pop(context, EditorResult(
       withGroup(record, groupId),
@@ -2604,7 +2901,7 @@ class _EditorState extends State<Editor> {
       case 'site': return input('site', 'Endereço do site');
       case 'ano': return input('ano', 'Ano', keyboard: TextInputType.number);
       case 'autor': return input('autor', 'Autor');
-      case 'formato': return dropdown('Formato', formato, widget.category == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v);
+      case 'formato': return dropdown('Formato', formato, base == 'Livros' ? ['Físico', 'E-book'] : ['Físico', 'Digital'], (v) => formato = v);
       case 'preco': return moneyInput('preco', 'Preço pago', fields['preco']!);
       case 'situacao': return dropdown('Situação', situacao, ['Baixar', 'Não baixar', 'Terminei', 'Abandonei'], (v) => situacao = v);
       case 'avaliacao': return ratingInput('Avaliação', ratingValue(avaliacao), (v) => setState(() => avaliacao = v == 0 ? '' : '$v'));
@@ -2972,7 +3269,7 @@ class _CategoryManagerState extends State<CategoryManager> {
     final ok = await showDialog<bool>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(
       title: const Text('Ícone da categoria'),
       content: SizedBox(width: 420, child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Icon(categoryIconChoices[chosen] ?? categoryIcon('${category['id']}'), size: 48, color: chosenCategoryColor({'corIcone': color})),
+        Icon(categoryIconChoices[chosen] ?? categoryIcon(categoryBase(category)), size: 48, color: chosenCategoryColor({'corIcone': color})),
         const SizedBox(height: 8),
         Flexible(child: GridView.count(shrinkWrap: true, crossAxisCount: 5, children: [
           for (final entry in categoryIconChoices.entries) IconButton(tooltip: entry.key.replaceAll('_', ' '), onPressed: () => update(() => chosen = entry.key), icon: Icon(entry.value, color: chosen == entry.key ? chosenCategoryColor({'corIcone': color}) : silver)),
