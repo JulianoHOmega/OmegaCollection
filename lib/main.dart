@@ -1969,23 +1969,27 @@ class _HomeState extends State<Home> {
       if (!mounted) return;
       final kind = decoded['tipoExportacao'] as String?;
       final target = kind == 'categoria' ? _matchingCategory(importedCats.single, categoryDefs) : null;
-      final mode = kind != null
-          ? await _choosePartialImport(kind, importedCats, imported, target)
-          : await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
-        title: const Text('Importar backup?'),
-        content: Text('${imported.length} registro(s) e ${importedCats.length} categoria(s).\n\n'
-          'Restaurar backup: substitui toda a coleção e recupera exatamente as categorias do arquivo, inclusive se não houver categorias padrão.\n\n'
-          'Mesclar: acrescenta os dados do arquivo, mantendo as categorias e registros atuais.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
-          if (items.isEmpty) ...[
-            TextButton(onPressed: () => Navigator.pop(ctx, 'merge'), child: const Text('Mesclar')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, 'replace'), child: const Text('Restaurar backup')),
-          ] else ...[
-            TextButton(onPressed: () => Navigator.pop(ctx, 'replace'), child: const Text('Restaurar backup')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, 'merge'), child: const Text('Mesclar')),
-          ],
-        ]));
+      final String? mode;
+      if (kind != null) {
+        mode = await _choosePartialImport(kind, importedCats, imported, target);
+      } else {
+        if (!mounted) return;
+        mode = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
+          title: const Text('Importar backup?'),
+          content: Text('${imported.length} registro(s) e ${importedCats.length} categoria(s).\n\n'
+            'Restaurar backup: substitui toda a coleção e recupera exatamente as categorias do arquivo, inclusive se não houver categorias padrão.\n\n'
+            'Mesclar: acrescenta os dados do arquivo, mantendo as categorias e registros atuais.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+            if (items.isEmpty) ...[
+              TextButton(onPressed: () => Navigator.pop(ctx, 'merge'), child: const Text('Mesclar')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, 'replace'), child: const Text('Restaurar backup')),
+            ] else ...[
+              TextButton(onPressed: () => Navigator.pop(ctx, 'replace'), child: const Text('Restaurar backup')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, 'merge'), child: const Text('Mesclar')),
+            ],
+          ]));
+      }
       if (!mounted || mode == null || loading || saving) return;
       // Partial files can never reach the whole-collection restoration branch.
       if (kind != null && !['merge', 'newCategory', 'replaceCategory'].contains(mode)) return;
