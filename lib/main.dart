@@ -742,6 +742,8 @@ class _HomeState extends State<Home> {
   String? selectedCategory;
   // null = all records; empty string = ungrouped; otherwise a group ID.
   String? selectedGroup;
+  // Missing category entry means all groups are included in category statistics.
+  final Map<String, Set<String>> statisticGroupFilters = {};
   Map<String, dynamic> get currentCategory => categoryDefs.firstWhere((c) => c['id'] == selectedCategory);
   bool inSelectedGroup(Map<String, dynamic> record) =>
       selectedGroup == null || groupContains(categoryGroups(currentCategory), selectedGroup, recordGroup(record));
@@ -1349,15 +1351,67 @@ class _HomeState extends State<Home> {
       ])),
     ]));
   }
+  Future<void> configureStatisticGroups(Map<String, dynamic> def, List<Map<String, dynamic>> groups) async {
+    final category = selectedCategory!;
+    const noGroup = '__sem_grupo__';
+    final options = <String, String>{
+      for (final group in groups) group['id'] as String: groupLabel(def, group['id'] as String),
+      if (selectedGroup == null) noGroup: 'Sem grupo',
+      if (selectedGroup != null && selectedGroup!.isNotEmpty) '__direto__': 'Diretamente neste grupo',
+    };
+    final current = statisticGroupFilters[category];
+    final selected = Set<String>.from(current ?? options.keys);
+    final result = await showDialog<Set<String>>(context: context, builder: (ctx) => StatefulBuilder(
+      builder: (ctx, update) => AlertDialog(
+        title: const Text('Grupos nas estatísticas'),
+        content: SizedBox(width: 380, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text('Escolha quais grupos serão considerados nas estatísticas. Você pode alterar esta seleção quando quiser.'),
+          const SizedBox(height: 8),
+          Row(children: [
+            TextButton(onPressed: () => update(() => selected.addAll(options.keys)), child: const Text('Todos')),
+            TextButton(onPressed: () => update(selected.clear), child: const Text('Nenhum')),
+          ]),
+          for (final entry in options.entries) CheckboxListTile(
+            dense: true, contentPadding: EdgeInsets.zero,
+            title: Text(entry.value), value: selected.contains(entry.key),
+            onChanged: (value) => update(() { if (value == true) { selected.add(entry.key); } else { selected.remove(entry.key); } }),
+          ),
+        ]))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, Set<String>.from(selected)), child: const Text('Aplicar')),
+        ],
+      ),
+    ));
+    if (result == null || !mounted) return;
+    setState(() {
+      if (result.length == options.length) {
+        statisticGroupFilters.remove(category);
+      } else {
+        statisticGroupFilters[category] = result;
+      }
+    });
+  }
   Widget categoryStatistics() {
     final category = selectedCategory!;
     final def = currentCategory;
-    final records = items.where((e) => e['categoria'] == category && inSelectedGroup(e)).toList();
+    final allGroups = categoryGroups(def);
+    final groupDefs = selectedGroup == '' ? <Map<String, dynamic>>[] : groupChildren(allGroups, selectedGroup);
+    final filter = statisticGroupFilters[category];
+    final filterGroups = selectedGroup == null ? groupChildren(allGroups, null) : groupDefs;
+    final filteredRecords = items.where((e) => e['categoria'] == category && inSelectedGroup(e)).where((record) {
+      if (filter == null) return true;
+      final id = recordGroup(record);
+      if (id == null) return filter.contains('__sem_grupo__') && selectedGroup == null;
+      if (selectedGroup != null && id == selectedGroup) return filter.contains('__direto__');
+      final groups = categoryGroups(def);
+      final root = parentOf(groups, id) ?? id;
+      return filter.contains(selectedGroup == null ? root : id);
+    }).toList();
+    final records = filteredRecords;
     final config = statisticsConfig(def);
     final types = statisticTypes(def);
     final labels = orderedFieldLabels(def);
-    final allGroups = categoryGroups(def);
-    final groupDefs = selectedGroup == '' ? <Map<String, dynamic>>[] : groupChildren(allGroups, selectedGroup);
     final charts = config['graficos'] != false;
     final metrics = config['campos'];
     final totals = <Widget>[];
@@ -1421,7 +1475,14 @@ class _HomeState extends State<Home> {
     return Card(child: ExpansionTile(key: ValueKey('stats:$category:$selectedGroup'),
       title: Text(title), subtitle: config['quantidade'] != false ? Text('${records.length} registros') : null,
       children: [
-        Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: saving ? null : configureStatistics, icon: const Icon(Icons.settings), label: const Text('Configurar estatísticas'))),
+        Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 0), child: Wrap(alignment: WrapAlignment.end, spacing: 8, children: [
+          if (filterGroups.isNotEmpty) TextButton.icon(
+            onPressed: saving ? null : () => configureStatisticGroups(def, filterGroups),
+            icon: const Icon(Icons.filter_list),
+            label: Text(filter == null ? 'Grupos: todos' : 'Grupos: ${filter.length} de ${filterGroups.length}'),
+          ),
+          TextButton.icon(onPressed: saving ? null : configureStatistics, icon: const Icon(Icons.settings), label: const Text('Configurar estatísticas')),
+        ])),
         if (totals.isEmpty) const ListTile(title: Text('Nenhuma estatística disponível.')),
         ...totals,
       ]));
